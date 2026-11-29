@@ -4,6 +4,16 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-29: M1-T1 committed and run on GitHub Actions
+
+- Committed as `79479a4` and pushed to `origin/terminal-browsing`.
+- Host Checks run [46226385343](https://github.com/Asmodeus14/Nyx/actions/runs/46226385343), triggered by `push`, concluded **success**:
+  - `Syscall table consistency`: 28 s, 140 arms, 143 numbers, no conflicts;
+  - `Host tests`: 82 s on a cold cache, `723 passed, 0 failed, 1 ignored`.
+- Not yet observed on GitHub: a red run from an injected failure, and the `pull_request` trigger.
+
+---
+
 ## 2026-11-29: M1-T1 re-verification (no code change)
 
 **Purpose.** Verify the 2026-11-27 claims independently before closing T1.

@@ -13,7 +13,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
 | Current task | **M1-T1**: host tests and the duplicate-syscall check in CI |
-| State | Implemented and verified locally. **Not ready to close**: two acceptance criteria need a GitHub Actions run, which needs a commit and push the user has not yet approved |
+| State | Committed `79479a4` and pushed to `terminal-browsing`. The first GitHub Actions run is green. **Not yet closed**: the red-CI negative check on GitHub is still outstanding |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
@@ -30,7 +30,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | M2–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |
 | Quick items Q-1..Q-5 | ⏸ pending | Isolated changes, not started |
 
-No task is complete. Nothing has been committed.
+No task is closed yet. M1-T1 is committed as `79479a4`.
 
 ## M1-T1 acceptance criteria
 
@@ -38,13 +38,13 @@ These come from [IMPLEMENTATION_BACKLOG](IMPLEMENTATION_BACKLOG.md#m1-t1--run-ho
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
-| 1 | The CI job runs on push and PR | ⚠️ **unverified** | The YAML parses, with triggers `push`, `pull_request` and `workflow_dispatch` **[M]**. The workflow has never run on GitHub |
+| 1 | The CI job runs on push and PR | ✔ push / ⚠️ PR not yet observed | Run [46226385343](https://github.com/Asmodeus14/Nyx/actions/runs/46226385343) on push of `79479a4`: both jobs **success** **[M]**. No `pull_request` event has fired yet |
 | 2 | ≥ 648 passed, 0 failed | ✔ locally | `bash tools/host-tests.sh` gave **723 passed / 0 failed / 1 ignored** on 2026-11-29 **[M]**. The original 10 crates sum to exactly 648 **[M]** |
 | 3 | The dup-arm step exits non-zero on an injected duplicate | ✔ locally | Injected duplicate gives exit 1, and the wrapper propagates it **[M]** (REGRESSION_LOG N1–N9) |
-| 4 | Job wall time ≤ 10 min with cache | ⚠️ **unverified** | Local warm run: host suite 110 s, syscheck 3 s **[M]**. CI timing is unknown |
+| 4 | Job wall time ≤ 10 min with cache | ✔ | First CI run, with a **cold** cache: `syscall-table` 28 s, `host-tests` 82 s **[M]**. The CI log shows `723 passed, 0 failed, 1 ignored` and 140 arms / 143 numbers, the same as local |
 | — | Backlog testing strategy: a PR with a broken assertion and one with a duplicate arm both turn CI red | ⚠️ **unverified on CI** | Both are reproduced locally (exit 1) **[M]** |
 
-**To close T1:** commit, push, observe both jobs green, then push a throwaway branch with an injected failure and observe red.
+**To close T1:** push a throwaway branch with an injected failure and observe red. Optionally open a PR to observe the `pull_request` trigger.
 
 ## Test status (2026-11-29, WSL Ubuntu-24.04, nightly-2026-07-01)
 
