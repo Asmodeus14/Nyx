@@ -112,23 +112,49 @@ hardware result, because a stale flash looks exactly like a fix that did not wor
 
 ## Host tests
 
-`cargo test --workspace` does **not** work (the `no_std` app crates cannot host-build). Test the
-library crates one at a time:
+`cargo test --workspace` does **not** work: the `no_std` app crates cannot host-build, because of a
+duplicate `panic_impl` lang item. Run everything host-testable with one script (WSL / Linux, from the
+repo root):
 
 ```bash
-for p in nyx-meridian nyx-quantum nyx-quantum-rt nyx-net nyx-htmltext nyx-json \
-         nyx-entity nyx-crypto nyx-toolchains qclang_compiler nyx-image nyx-api; do
-  cargo test -p "$p"
-done
+bash tools/host-tests.sh          # every host-testable crate + the kernel's pure test modules
+bash tools/host-tests.sh --list   # how each workspace member is classified, and why
 ```
 
-Kernel-internal logic that is pure (e.g. `nyx-kernel/src/drivers/gesture.rs`) carries `#[cfg(test)]`
-modules that can be compiled standalone with `rustc --test`.
+The script runs:
+- one `cargo test --locked -p <crate>` per crate in its `TESTED` list;
+- each pure kernel module in `KERNEL_PURE_MODULES` (currently `drivers/gesture.rs` and
+  `drivers/hid_desc.rs`), compiled standalone with `rustc --test` through a temp wrapper crate that
+  supplies `extern crate alloc`. Kernel sources are only read.
 
-Before adding a syscall, run `tools/check_dup_syscall_arms.sh`: the dispatcher is compiled with
-warnings allowed, so a duplicate match arm silently shadows instead of failing.
+**Every workspace member must appear in exactly one of `TESTED` / `EXCLUDED`** (excluded ones carry a
+reason). A new crate that is in neither fails the run, so it cannot silently go untested.
+
+Baseline on 2026-11-27: **723 passed, 0 failed, 1 ignored**.
+
+⚠️ Some `nyx-icons-gen` tests *skip* (and count as passed) when the `Nyx-ui` design checkout is
+absent, as it is on CI. They exercise the generator only where that checkout exists.
+
+Before adding a syscall, run `bash tools/check_dup_syscall_arms.sh`. The dispatcher is compiled with
+warnings allowed, so a duplicate match arm silently shadows instead of failing. The script runs
+`tools/syscheck`, which parses `syscall_dispatch_inner` with `syn` and applies Rust's match
+semantics:
+- An unguarded arm claims its numbers, so any later arm with the same number is reported as dead
+  code, with both line numbers.
+- Guarded arms (`502 if … =>`) claim nothing.
+- An early catch-all is reported.
+- Patterns it cannot classify, such as named constants, fail closed with exit status 2.
+
+`--list` prints the number → line table.
 
 ## CI
+
+`.github/workflows/host-checks.yaml` (**every** push and PR, any branch). Two jobs on the pinned
+toolchain:
+- `syscall-table` runs `tools/check_dup_syscall_arms.sh --list`.
+- `host-tests` runs `tools/host-tests.sh`.
+
+Either failing fails the workflow. Neither builds an image or needs QEMU.
 
 `.github/workflows/build.yaml` (push / PR to `master` or `main`): installs the pinned toolchain with
 both targets, installs QEMU + OVMF, runs `./Build.sh` (the runner sees `CI` and skips launching QEMU),

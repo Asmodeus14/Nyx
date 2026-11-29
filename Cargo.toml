@@ -8,6 +8,9 @@ members = [
     # Rasterizes the Meridian icon set out of the design document into a coverage table. Host-only,
     # run by hand — see the module docs for why it is not a build.rs.
     "tools/icons",
+    # CI check: no two arms of the kernel's syscall dispatcher may claim the same number. Host-only;
+    # parses `nyx-kernel/src/interrupts.rs` with `syn`. Run via tools/check_dup_syscall_arms.sh.
+    "tools/syscheck",
     
     # Libraries
     "libs/api",

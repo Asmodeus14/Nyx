@@ -1,0 +1,71 @@
+name: Host Checks
+
+# Fast correctness gate. Runs on EVERY push and pull request (any branch), unlike build.yaml, which
+# builds the bootable image for master/main only. Nothing here boots Nyx or needs QEMU.
+#
+#   syscall-table : no two arms of the kernel's syscall dispatcher claim the same number
+#                   (tools/check_dup_syscall_arms.sh → tools/syscheck)
+#   host-tests    : every host-testable crate + the kernel's pure test modules
+#                   (tools/host-tests.sh)
+#
+# Reproduce locally (WSL / Linux, from the repo root):
+#   tools/check_dup_syscall_arms.sh
+#   tools/host-tests.sh
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  syscall-table:
+    name: Syscall table consistency
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # PINNED nightly; must match rust-toolchain.toml (same step as build.yaml). The targets are
+      # listed so rustup does not have to reconcile rust-toolchain.toml mid-run.
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-01
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check for duplicate / unreachable syscall dispatch arms
+        run: bash tools/check_dup_syscall_arms.sh --list
+
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust Nightly Toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-07-01
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run host tests
+        run: bash tools/host-tests.sh

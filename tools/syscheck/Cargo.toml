@@ -1,0 +1,24 @@
+[package]
+name = "nyx-syscheck"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Host-only CI check: no syscall number may be dispatched by two arms of the kernel's syscall
+# `match`. Rust tries arms in order, so a second arm for the same number is dead code. The kernel is
+# `#![allow(warnings)]`, so `unreachable_patterns` never fires. This has shipped a dead mprotect.
+#
+# It parses the dispatcher with `syn` instead of grepping it. Indentation, guards
+# (`502 if … =>`), or-patterns, ranges and catch-alls are then understood the way the compiler
+# understands them. `syn`/`proc-macro2` were already in Cargo.lock (bindgen's build graph), so this
+# adds no new crates to the lock. `span-locations` is what makes `Span::start().line` real outside a
+# proc macro, so every finding can name its line.
+#
+# Never built for Nyx. Build.sh builds each app from its own directory and the kernel by package,
+# so this member is never part of those invocations and cannot change their feature resolution.
+
+[dependencies]
+# `printing` is required for `syn::spanned::Spanned` (line numbers). It pulls in `quote`, which is
+# already in the lock as syn's own dependency.
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing"] }
+proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
