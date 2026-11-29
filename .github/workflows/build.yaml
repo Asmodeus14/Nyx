@@ -109,6 +109,19 @@ jobs:
         NYX_SELFTEST_OUT: target/qemu-selftest
       run: bash tools/qemu-selftest.sh
 
+    # The vendor-sensitive cases again, on the runner's REAL CPU. TCG emulates SYSRET and
+    # exceptions its own way: B10 passed under TCG even before the M1-T4 fix. GitHub's hosts are a
+    # mix of AMD EPYC and Intel Xeon, and the KVM boot step above logs which one ran. These cases
+    # must pass on both.
+    - name: Ring-3 boundary self-test (KVM, vendor-sensitive cases)
+      if: always()
+      timeout-minutes: 10
+      env:
+        NYX_SMOKE_ACCEL: kvm
+        NYX_SELFTEST_CASES: "B08 B09 B10 B13"
+        NYX_SELFTEST_OUT: target/qemu-selftest-kvm
+      run: bash tools/qemu-selftest.sh
+
     # The serial log is the only record of a failing boot. CI images carry no credentials: Build.sh
     # bakes an empty file when quantum-credentials.txt is absent.
     - name: Archive boot smoke-test logs
@@ -122,4 +135,6 @@ jobs:
           target/qemu-smoke/*/result.txt
           target/qemu-selftest/summary.txt
           target/qemu-selftest/*/serial.log
+          target/qemu-selftest-kvm/summary.txt
+          target/qemu-selftest-kvm/*/serial.log
         if-no-files-found: ignore

@@ -4,6 +4,40 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-29: M1-T4 SYSCALL/SYSRET hardening
+
+**Kernel changes** (`nyx-kernel/src/interrupts.rs`). Everything except `cld` sits behind `pub const HARDEN_SYSCALL_EXIT: bool = true`.
+
+| Change | Detail |
+|---|---|
+| FMASK | `SYSCALL_FMASK = 0x47700` (IF, TF, DF, IOPL, NT, AC). Each core logs `[SYSCALL] apic N FMASK=… (harden=…)` once |
+| Entry stub | `cld` right after `swapgs`, unconditional |
+| `rt_sigreturn` | `r11 = (sf.rflags & 0x240CD5) \| 0x202`, so TF, NT, IOPL and VM are stripped and IF is forced |
+| Exit guard | In `syscall_dispatcher`, after `deliver_pending_signal`: if `frame.rcx >= 0x0000_8000_0000_0000`, log it and kill the process via the exit path, with status 139. The fallback is `terminate_current_user_process` |
+
+**Userland changes.**
+- `tests/boundary`: counts status 139 as "killed".
+- `apps/init`: the self-test mode can run an absolute path and print `[SELFTEST] EXEC <path> status=N`.
+- `tools/selftest.xfail`: B08 and B09 removed.
+- `build.yaml`: a new KVM step for B08, B09, B10 and B13.
+
+**Results** (local TCG). These are the acceptance criteria.
+
+| Criterion | Result |
+|---|---|
+| AC1 | B08, B09 and B10 PASS: the child is killed, there is no `!!PANIC`, and the canary is ok. Full suite: 14 cases, 0 mismatches, 292 s |
+| AC2 | The smoke boot passes: 9/9 markers in 11 s |
+| AC3 | FMASK reads back `0x47700` on APICs 0, 1, 2 and 3 |
+
+Further checks:
+- **Rollback.** With `HARDEN_SYSCALL_EXIT=false`, FMASK is `0x200`, B08 is PANIC and B09 is FAIL, so the toggle demonstrably restores the old behaviour.
+- **musl.** `smoke` is 10/10 and `eventloop` is 13/13, both exit 0.
+- **Userland TF reliance.** A grep of `vendor/nyx-std`, `vendor/musl-patches`, `libs`, `apps` and `tests` found nothing that relies on TF. The risk the spec marked [A] is now [V].
+
+**Needs hardware.** These changes touch every syscall entry and exit. One sanity boot on the Intel laptop is recommended before a release (check the build stamp first).
+
+---
+
 ## 2026-11-29: M1-T3 ring-3 boundary self-test suite
 
 **Files.**

@@ -1470,10 +1470,37 @@ pub fn init_syscalls() {
         let mut lstar_msr = Msr::new(0xC0000082);
         lstar_msr.write(syscall_handler_asm as *const () as u64);
 
+        // SYSCALL clears every RFLAGS bit set in FMASK. With only IF set, TF/DF/AC/NT/IOPL from
+        // user mode entered the kernel: TF made the first kernel instruction raise #DB (no handler
+        // yet, so #NP) and panicked the box (M1-T3 case B08). The user's own RFLAGS still come
+        // back unchanged at SYSRET, from R11.
         let mut fmask_msr = Msr::new(0xC0000084);
-        fmask_msr.write(RFlags::INTERRUPT_FLAG.bits());
+        fmask_msr.write(if HARDEN_SYSCALL_EXIT { SYSCALL_FMASK } else { RFlags::INTERRUPT_FLAG.bits() });
+
+        // AC3: log the readback once per core. This runs on the BSP and on every AP. APIC ID via
+        // CPUID: early in AP bring-up nothing per-core is trustworthy.
+        let readback = fmask_msr.read();
+        let apic = core::arch::x86_64::__cpuid(1).ebx >> 24;
+        crate::serial_println!("[SYSCALL] apic {} FMASK={:#x} (harden={})", apic, readback, HARDEN_SYSCALL_EXIT);
     }
 }
+
+/// M1-T4 master switch: SYSCALL/SYSRET hardening. Set `false` to roll back to the old behaviour in
+/// one line (FMASK = IF only, sigreturn RFLAGS unsanitised, no canonical-RIP check on exit). The
+/// `cld` in the entry stub is unconditional, because it cannot change any correct behaviour.
+pub const HARDEN_SYSCALL_EXIT: bool = true;
+
+/// IF | TF | DF | IOPL | NT | AC = 0x200 | 0x100 | 0x400 | 0x3000 | 0x4000 | 0x40000.
+pub const SYSCALL_FMASK: u64 = 0x47700;
+
+/// The RFLAGS bits a signal handler may legitimately hand back through rt_sigreturn: CF, PF, AF,
+/// ZF, SF, DF, OF, AC and ID. Everything else is forced: IF on, reserved bit 1 set, and TF, NT,
+/// IOPL, RF and VM off.
+const SIGRETURN_RFLAGS_KEEP: u64 = 0x240CD5;
+
+/// The first non-canonical lower-half address. A SYSRET to RCX >= this takes #GP IN RING 0 on
+/// Intel, on the user's stack. On AMD, the fault is in ring 3.
+const USER_RIP_LIMIT: u64 = 0x0000_8000_0000_0000;
 
 #[repr(C)]
 pub struct SyscallStackFrame {
@@ -1488,7 +1515,8 @@ core::arch::global_asm!(r#"
 .global syscall_handler_asm
 syscall_handler_asm:
     swapgs
-    mov gs:[8], rsp           
+    cld                       // M1-T4: DF=0 for kernel code, whatever FMASK says (also masked there)
+    mov gs:[8], rsp
     mov rsp, gs:[0]           
     
     push qword ptr gs:[8]    // <--- PUSH USER RSP INTO THE FRAME
@@ -1615,6 +1643,22 @@ pub extern "C" fn syscall_dispatcher(frame: &mut SyscallStackFrame) {
     // any one of them would skip delivery — a signal that only arrives after *some* syscalls is
     // worse than one that never arrives, because the bug is intermittent.
     unsafe { deliver_pending_signal(frame); }
+
+    // M1-T4: the ONE exit check. Every return path converges here before `sysretq`: an ordinary
+    // syscall, rt_sigreturn, signal delivery and execve. SYSRET to a non-canonical RCX takes #GP in
+    // RING 0 on Intel, on the user's RSP (case B10, SEC-04). So never attempt it: terminate the
+    // process with SIGSEGV semantics (exit status 128+11) through the ordinary exit path.
+    if HARDEN_SYSCALL_EXIT && frame.rcx >= USER_RIP_LIMIT {
+        crate::serial_println!(
+            "\n[SYSRET] refusing non-canonical return RIP {:#x}; terminating the process (SIGSEGV)",
+            frame.rcx
+        );
+        frame.rax = 60;              // SYS_EXIT
+        frame.rdi = 128 + 11;        // the status a SIGSEGV death reports
+        syscall_dispatch_inner(frame);
+        // The exit arm does not return to a dead process. If it ever does, use the fault path.
+        terminate_current_user_process();
+    }
 
     crate::schedstats::note_syscall_exit();
 }
@@ -1835,7 +1879,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rdi = sf.rdi; frame.rsi = sf.rsi; frame.rbp = sf.rbp; frame.rdx = sf.rdx;
             frame.rbx = sf.rbx;
             frame.rcx = sf.rip;       // sysretq returns here
-            frame.r11 = sf.rflags;    // ...with these flags
+            // ...with these flags. Sanitised (M1-T4): a forged frame used to hand IOPL=3 straight to
+            // SYSRET, granting user-mode port I/O (case B09). It could also set TF, NT or VM.
+            frame.r11 = if HARDEN_SYSCALL_EXIT {
+                (sf.rflags & SIGRETURN_RFLAGS_KEEP) | 0x202
+            } else {
+                sf.rflags
+            };
             frame.user_rsp = sf.rsp;
             let percpu = crate::percpu::current();
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];

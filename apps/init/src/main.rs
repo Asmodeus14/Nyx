@@ -37,12 +37,38 @@ pub extern "C" fn _start() -> ! {
 fn selftest_if_requested() {
     let fd = sys_open("/mnt/nvme/selftest");
     if fd < 0 { return; }
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 128]; // a case ID, or an absolute program path (see below)
     let n = sys_read(fd, &mut buf);
     sys_close(fd);
     let n = if n > 0 { (n as usize).min(buf.len()) } else { 0 };
     let case = core::str::from_utf8(&buf[..n]).unwrap_or("").trim_matches(char::from(0)).trim();
     if case.is_empty() { return; }
+
+    // A case that is an absolute PATH means: run that program and report how it exited. This is
+    // for real userland (the musl tests in apps/HelloC.nyx) under a changed kernel, e.g. M1-T4's
+    // SYSCALL/SYSRET hardening. The line is `[SELFTEST] EXEC <path> status=<n>`.
+    if case.starts_with('/') {
+        sys_print("[INIT] SELFTEST exec ");
+        sys_print(case);
+        sys_print("\n");
+        let pid = sys_fork();
+        if pid == 0 {
+            sys_execve(case);
+            sys_exit(127);
+        }
+        let mut status: i32 = 0;
+        syscall(61, pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0); // wait4
+        let code = ((status >> 8) & 0xff) as u32;
+        let mut d = [b'0'; 3];
+        d[0] = b'0' + (code / 100) as u8; d[1] = b'0' + (code / 10 % 10) as u8; d[2] = b'0' + (code % 10) as u8;
+        sys_print("[SELFTEST] EXEC ");
+        sys_print(case);
+        sys_print(" status=");
+        sys_print(core::str::from_utf8(&d).unwrap_or("???"));
+        sys_print("\n");
+        sys_power(POWER_OFF);
+        loop { sys_sleep_ms(1000); }
+    }
 
     sys_print("[INIT] SELFTEST mode: running Boundary.nyx ");
     sys_print(case);

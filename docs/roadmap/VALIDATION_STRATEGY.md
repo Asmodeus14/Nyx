@@ -106,6 +106,18 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 
 **CI [M].** Run 46267599353 (PR #13, `ubuntu-26.04`, TCG) gave the **same 14 outcomes**: 0 mismatches in 180 s, at 10 s per clean case and 19–20 s per panic.
 
+**After M1-T4 [M].** Measured on 2026-11-29 under TCG, and also run under KVM on CI.
+
+| Case | Outcome | Time | Detail |
+|---|---|---|---|
+| B08 | **PASS** | 18 s | FMASK now clears TF on entry. The trap fires after SYSRET, in ring 3, and kills only the child |
+| B09 | **PASS** | 18 s | Sigreturn RFLAGS are masked with `0x240CD5`. With IOPL=3 refused, the port read raises #GP in ring 3 |
+| B10 | **PASS** | 19 s | The exit guard refuses the non-canonical RIP: the child exits with status 139 (SIGSEGV), and the kernel is never asked to SYSRET there |
+
+Two further checks:
+- **The rollback toggle works.** With `HARDEN_SYSCALL_EXIT=false`, FMASK reads back `0x200`, B08 PANICs again and B09 FAILs again. B10 under TCG is the same false pass as before.
+- **The musl programs pass on the hardened kernel.** `tests/helloc/smoke` is 10/10 and `eventloop` is 13/13, both exit 0. They ran through init's path-exec self-test mode.
+
 **Harness limitation [V].** The kernel's kill path never sets an exit code, so `wait4` reports a killed child as `exit(0)`. Boundary's children therefore never exit 0 on purpose, and status 0 is read as "killed". A real signal status in `wait4` belongs to M4/M5.
 
 ## 5. Measurement rules
