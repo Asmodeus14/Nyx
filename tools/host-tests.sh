@@ -35,6 +35,7 @@ declare -A EXCLUDED=(
   [nyx-glcube]="no_std ring-3 binary"
   [nyx-imageviewer]="no_std ring-3 binary"
   [nyx-wifiagent]="no_std ring-3 binary"
+  [nyx-boundary]="no_std ring-3 binary (M1-T3 self-test; exercised by tools/qemu-selftest.sh)"
 )
 
 # Kernel source files whose #[cfg(test)] modules are pure logic with no hardware access. Each is

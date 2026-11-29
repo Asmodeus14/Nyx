@@ -174,5 +174,15 @@ Either failing fails the workflow. Neither builds an image or needs QEMU.
    - **under KVM**, on the runner's real CPU, which is a mix of AMD EPYC and Intel Xeon.
 
    Both are gates. KVM catches vendor differences that TCG does not model: it found the AMD-only STAR/SYSRET `#GP` (REGRESSION_LOG).
-6. Uploads the serial logs as `qemu-smoke-logs`, even on failure.
+6. Runs the **ring-3 boundary self-test**, `tools/qemu-selftest.sh`, under TCG:
+   - one boot per case;
+   - hostile syscalls from user mode;
+   - strict against `tools/selftest.xfail`. An expected failure that starts passing is also red, so each fix must remove its case from the list.
+7. Uploads the serial logs as `qemu-smoke-logs`, even on failure.
+
+**Running the self-test locally** (WSL / Linux; needs `debugfs` from e2fsprogs):
+- `bash tools/qemu-selftest.sh` runs every case, about 5 min under TCG.
+- `NYX_SELFTEST_CASES="B01 B13" bash tools/qemu-selftest.sh` runs a subset.
+
+Each case's serial log is in `target/qemu-selftest/<case>/`. The case catalogue and measured outcomes are in `docs/roadmap/VALIDATION_STRATEGY.md` §4. The image ships `apps/Boundary.nyx`, but it is inert: init runs it only when the disk has a `/selftest` file, which only the harness writes.
 `release.yaml` handles releases.
