@@ -69,8 +69,8 @@ jobs:
         sudo udevadm control --reload-rules
         sudo udevadm trigger --name-match=kvm
         ls -l /dev/kvm || echo "no /dev/kvm on this runner; the smoke test will use TCG"
-        # Host CPU, for task #38: the KVM #GP is intermittent. This line shows whether it follows
-        # a CPU model.
+        # Host CPU vendor and model. KVM exposes the real CPU, and vendor differences matter: #38 was
+        # AMD-only.
         lscpu | grep -E '^(Vendor ID|Model name|CPU\(s\)):' || true
 
     # The GATE: software-emulated CPU (TCG), the configuration validated 10/10 locally.
@@ -83,19 +83,16 @@ jobs:
         # 6 s (run 46236766482).
       run: bash tools/qemu-smoke.sh
 
-    # KNOWN-FLAKY EXPECTED FAILURE: on a real CPU (KVM) the kernel INTERMITTENTLY takes #GP(0x28)
-    # on `iretq` in yield_interrupt_stub about 6 s into boot (REGRESSION_LOG "KVM #GP", task #38).
-    # It hit in 3 runs, then a clean boot in run 46238147172. This step passes on a clean boot or on
-    # exactly that failure; any OTHER failure turns it red. When #38 is fixed, delete
-    # NYX_SMOKE_EXPECT_FAIL and NYX_SMOKE_XFAIL_MODE so a KVM boot becomes a plain gate.
-    - name: Boot smoke test (KVM, known-flaky failure)
+    # A second GATE: a real CPU (KVM). TCG does not model every vendor difference. This boot is
+    # what caught #38, the STAR SYSRET base without RPL 3: AMD ran user mode with SS = 0x28 and
+    # took #GP(0x28) on iretq. GitHub's hosts are a mix of AMD EPYC and Intel Xeon; the step logs
+    # which one this run got.
+    - name: Boot smoke test (KVM, gate)
       if: always()
       timeout-minutes: 15
       env:
         NYX_SMOKE_ACCEL: kvm
         NYX_SMOKE_OUT: target/qemu-smoke/kvm
-        NYX_SMOKE_EXPECT_FAIL: "EXCEPTION: GPF Error: 40 (0x28)"
-        NYX_SMOKE_XFAIL_MODE: flaky
       run: bash tools/qemu-smoke.sh
 
     # The serial log is the only record of a failing boot. CI images carry no credentials: Build.sh

@@ -97,7 +97,8 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 |---|---|---|---|---|---|
 | E2 TCG, WSL, 16 threads | 10 | **10/10** | **11 s** | 10–12 s | local, 2026-11-29 **[M]** |
 | GitHub `ubuntu-26.04` runner, TCG (the gate) | 1 | 1/1 | 6 s | — | CI run 46236766482 **[M]** |
-| GitHub `ubuntu-26.04` runner, KVM | 1 | **strict xfail** | — | — | `#GP(0x28)` on `iretq` at about 6 s. See REGRESSION_LOG **[M]** |
+| GitHub `ubuntu-26.04` runner, KVM, before the STAR fix | 9 | 1/9 | — | — | `#GP(0x28)` on `iretq` at about 6 s on every AMD host where the CPU was logged (#38) **[M]**. The one pass (run 46238147172) predates CPU logging; an Intel host is likely **[A]** |
+| GitHub `ubuntu-26.04` runner, KVM, after `0811c85` | 5 | **5/5** | 6 s | 5–7 s | Hosts: EPYC 7763 ×2, 9V45, 9V74, Xeon 8573C. Runs 46244799826, 46244804186, 46244808693, 46244813939, 46244819200 **[M]** |
 
 **Where the time goes, per marker (local run 6).**
 - **Kernel, ≈ 4 s:** the five kernel markers, ending with `[NVME] multi-block reads verified`.

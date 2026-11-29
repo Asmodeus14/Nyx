@@ -733,6 +733,47 @@ extern "x86-interrupt" fn gpf_handler(stack_frame: InterruptStackFrame, error_co
             "err {:#x} at ip {:#x}", error_code, stack_frame.instruction_pointer.as_u64()));
         terminate_current_user_process();
     }
+    // ★ #38 diagnostic: a kernel #GP whose faulting instruction is `iretq`.
+    //
+    // On CI (KVM) the kernel intermittently takes #GP(0x28) on the `iretq` in yield_interrupt_stub.
+    // When `iretq` faults, the frame it was trying to load is still on the stack at the faulting
+    // context's RSP. Dump it: RIP, CS, RFLAGS, RSP and SS of the context being resumed are the
+    // evidence. Also dump the core's APIC ID.
+    //
+    // Read the APIC ID with CPUID, NOT through percpu. When the frame returns to ring 3, the stub
+    // runs `swapgs` BEFORE `iretq`, so a fault on that `iretq` lands here with the USER's GS base.
+    // Lock-free `bc`/`bc_hex` only, like the double-fault path.
+    //
+    // Diagnostic only: nothing is changed, and the panic below still happens.
+    {
+        let ip = stack_frame.instruction_pointer.as_u64();
+        let rsp = stack_frame.stack_pointer.as_u64();
+        // `iretq` is REX.W + CF. Reading two bytes of kernel text at the faulting IP is safe.
+        let is_iretq = unsafe {
+            core::ptr::read_volatile(ip as *const u8) == 0x48
+                && core::ptr::read_volatile((ip + 1) as *const u8) == 0xCF
+        };
+        if is_iretq && rsp > 0x1000 && rsp & 7 == 0 {
+            let f = rsp as *const u64;
+            let apic_id = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 };
+            crate::serial::bc("\n!!IRETQ-GP frame: rip=");
+            crate::serial::bc_hex(unsafe { core::ptr::read_volatile(f) });
+            crate::serial::bc(" cs=");
+            crate::serial::bc_hex(unsafe { core::ptr::read_volatile(f.add(1)) });
+            crate::serial::bc(" rflags=");
+            crate::serial::bc_hex(unsafe { core::ptr::read_volatile(f.add(2)) });
+            crate::serial::bc(" rsp=");
+            crate::serial::bc_hex(unsafe { core::ptr::read_volatile(f.add(3)) });
+            crate::serial::bc(" ss=");
+            crate::serial::bc_hex(unsafe { core::ptr::read_volatile(f.add(4)) });
+            crate::serial::bc(" | at rsp=");
+            crate::serial::bc_hex(rsp);
+            crate::serial::bc(" apic=");
+            crate::serial::bc_hex(apic_id as u64);
+            crate::serial::bc("\n");
+        }
+    }
+
     // ★ Record the faulting IP in CMOS BEFORE panicking, so it survives to the next boot.
     //
     // The screen is not a trustworthy channel for this. A #GP here was transcribed off a red screen
@@ -1413,8 +1454,18 @@ pub fn init_syscalls() {
 
         Efer::update(|flags| *flags |= EferFlags::SYSTEM_CALL_EXTENSIONS);
 
+        // STAR[63:48] is the SYSRET selector base: SYSRET loads CS = base + 16 and SS = base + 8.
+        // It MUST carry RPL 3 (0x20 | 3 = 0x23), as Linux's __USER32_CS does.
+        //
+        // Intel (and QEMU's TCG) force RPL 3 onto both selectors. AMD does NOT for SS: with a base
+        // of 0x20, user mode ran with SS = 0x28 (RPL 0). The next interrupt from ring 3 then pushed
+        // SS = 0x28, and the `iretq` back to ring 3 took #GP(0x28). That was task #38: an
+        // intermittent panic about 6 s into boot on every AMD KVM host, never seen on the Intel
+        // laptop or under TCG. Measured: the faulting frame was cs=0x33 ss=0x28.
+        //
+        // With 0x23: CS = 0x33, SS = 0x2B on every vendor. The selectors are unchanged on Intel.
         let mut star_msr = Msr::new(0xC0000081);
-        star_msr.write((0x20_u64 << 48) | (0x08_u64 << 32)); 
+        star_msr.write((0x23_u64 << 48) | (0x08_u64 << 32));
 
         let mut lstar_msr = Msr::new(0xC0000082);
         lstar_msr.write(syscall_handler_asm as *const () as u64);

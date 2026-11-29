@@ -4,35 +4,26 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
-### KVM #GP: kernel takes #GP(0x28) on `iretq` in `yield_interrupt_stub` on a real CPU (found by M1-T2)
+None.
+
+### Fixed: AMD-only #GP(0x28) on `iretq`, from the STAR SYSRET base lacking RPL 3 (#38, found by M1-T2)
 
 | Since | Regression | Evidence | Status |
 |---|---|---|---|
-| Unknown. Not a regression of this work; first observable once CI could boot under KVM | Clean build under KVM: `[INIT] … (PID 1)` and `[Thermal] … Online` print, then `EXCEPTION: GPF Error: 40 (0x28)` at `IP 0x1454932`, which is the `iretq` in `yield_interrupt_stub` (handler `interrupts.rs:750`) | CI run 46235744577. Under TCG the same tree boots 10/10 locally, and 1/1 on CI (run 46236766482) | **OPEN** (task #38). **Intermittent.** It hit in runs 46235744577, 46236766482 and 46237306996, then the post-merge `master` run 46238147172 booted cleanly under KVM. CI now runs it as a **known-flaky xfail** (`NYX_SMOKE_XFAIL_MODE=flaky`): a clean boot or exactly this #GP passes, and any other failure is red. The KVM step logs the host CPU model to show whether the bug follows a CPU |
+| Latent since STAR was written as `0x20 << 48`. Never seen on the Intel laptop or under TCG; first observable once CI booted under KVM on AMD hosts | Under KVM on AMD, init (PID 1) is interrupted in user mode after a SYSRET. The `iretq` back to ring 3 in `yield_interrupt_stub` then takes `#GP(0x28)` about 6 s into boot, and the kernel panics | Before the fix, 9 KVM runs: **8 #GP**. The one pass (46238147172) predates CPU logging; an Intel host is likely **[A]** | **Fixed in `0811c85`.** 5/5 clean KVM boots on EPYC 7763 ×2, 9V45, 9V74 and Xeon 8573C. The KVM step is now a plain gate |
 
-**Guest TSC as a host fingerprint.**
+**Root cause [M].**
+- The diagnostic in `dad27cf` dumps the frame a faulting `iretq` was loading. It showed `rip=0x40000039 cs=0x33 rflags=0x246 rsp=0x7fff0001fe58 ss=0x28 apic=0` in 3/3 runs, on EPYC 7763, 9V45 and 9V74.
+- No kernel code writes SS `0x28` into a frame, so **the CPU pushed it**: user mode was running with SS = `0x28`, RPL 0.
+- SYSRET loads SS = `STAR[63:48] + 8`. Nyx had `STAR[63:48] = 0x20`.
+- Intel, and QEMU's TCG, force RPL 3 onto that SS; AMD does not.
+- The first interrupt from ring 3 then saved SS `0x28`, and the `iretq` back to CPL 3 rejected an SS with RPL ≠ 3 using exactly this error code.
 
-| Run | TSC | Outcome |
-|---|---|---|
-| 46235744577 | 2597 MHz | #GP |
-| 46236766482 | 2446 MHz | #GP |
-| 46237306996 | 2597 MHz | #GP |
-| 46238147172 | 2301 MHz | clean |
+**Fix.** `STAR[63:48] = 0x23`, the RPL-3 base that Linux uses (`__USER32_CS`). SYSRET now gives CS `0x33` / SS `0x2B` on every vendor. Intel's selectors are unchanged, and the syscall ABI is unaffected. `init_syscalls()` runs on the BSP and on every AP.
 
-Inconclusive so far: a timing race and a CPU-specific trigger both fit.
+**Kept.** The `#GP` handler's `!!IRETQ-GP frame:` dump stays. It is diagnostic only: lock-free, and it reads the APIC ID with CPUID because it may run with the user's GS.
 
-**What is known [V/M].**
-- Selector `0x28` is GDT entry 5, user data (the SYSRET SS); user frames use SS `0x2B` and CS `0x33`.
-- The GDTs in `main.rs` and `gdt.rs` have the same layout.
-- The faulting `iretq` follows the stub's `testq $3, 8(%rsp)` / `swapgs` sequence.
-
-**Not yet known [A].**
-- Which task's frame it is, and which field the CPU rejects. A ring-0 return with SS `0x2B` would raise exactly this error code.
-- Why TCG accepts it. TCG does not enforce every `iretq` check a real CPU does.
-
-This is privilege-boundary work, in M1-T4/T5 territory.
-
-**Reproducing it** needs KVM. Locally that means adding the user to the `kvm` group, a user decision. Otherwise, use CI.
+**Lesson.** TCG is not a CPU-vendor oracle. The KVM gate exists because of this bug.
 
 ### Fixed: CI-built kernels #UD at boot, from AVX in ubuntu-26.04's GCC (found by M1-T2)
 
