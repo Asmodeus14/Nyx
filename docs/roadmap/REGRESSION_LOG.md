@@ -8,7 +8,18 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 | Since | Regression | Evidence | Status |
 |---|---|---|---|
-| Unknown. Not a regression of this work; first observable once CI could boot under KVM | Clean build under KVM: `[INIT] … (PID 1)` and `[Thermal] … Online` print, then `EXCEPTION: GPF Error: 40 (0x28)` at `IP 0x1454932`, which is the `iretq` in `yield_interrupt_stub` (handler `interrupts.rs:750`) | CI run 46235744577. Under TCG the same tree boots 10/10 locally, and 1/1 on CI (run 46236766482) | **OPEN** (task #38). CI runs it as a **strict xfail** (`NYX_SMOKE_EXPECT_FAIL`), so it turns red when it is fixed or changes |
+| Unknown. Not a regression of this work; first observable once CI could boot under KVM | Clean build under KVM: `[INIT] … (PID 1)` and `[Thermal] … Online` print, then `EXCEPTION: GPF Error: 40 (0x28)` at `IP 0x1454932`, which is the `iretq` in `yield_interrupt_stub` (handler `interrupts.rs:750`) | CI run 46235744577. Under TCG the same tree boots 10/10 locally, and 1/1 on CI (run 46236766482) | **OPEN** (task #38). **Intermittent.** It hit in runs 46235744577, 46236766482 and 46237306996, then the post-merge `master` run 46238147172 booted cleanly under KVM. CI now runs it as a **known-flaky xfail** (`NYX_SMOKE_XFAIL_MODE=flaky`): a clean boot or exactly this #GP passes, and any other failure is red. The KVM step logs the host CPU model to show whether the bug follows a CPU |
+
+**Guest TSC as a host fingerprint.**
+
+| Run | TSC | Outcome |
+|---|---|---|
+| 46235744577 | 2597 MHz | #GP |
+| 46236766482 | 2446 MHz | #GP |
+| 46237306996 | 2597 MHz | #GP |
+| 46238147172 | 2301 MHz | clean |
+
+Inconclusive so far: a timing race and a CPU-specific trigger both fit.
 
 **What is known [V/M].**
 - Selector `0x28` is GDT entry 5, user data (the SYSRET SS); user frames use SS `0x2B` and CS `0x33`.

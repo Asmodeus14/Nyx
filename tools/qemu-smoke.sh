@@ -18,6 +18,8 @@
 #   NYX_SMOKE_MARKERS   markers file (default tools/qemu-smoke.markers)
 #   NYX_SMOKE_EXPECT_FAIL  <fixed string>: strict expected failure. Exit 0 only if the boot fails
 #                       AND the serial log contains it; a pass (XPASS) or a different failure exits 1
+#   NYX_SMOKE_XFAIL_MODE   strict (default) | flaky. In flaky mode, for an intermittent bug, a clean
+#                       boot is tolerated too; a DIFFERENT failure still exits 1
 #   NYX_SMOKE_OUT       output dir; serial.log, qemu.log and result.txt are written here
 #                       (default target/qemu-smoke)
 #
@@ -170,13 +172,22 @@ show_tail() {
 # bug can neither silently disappear (the xfail would go stale) nor change shape unnoticed.
 if [ -n "${NYX_SMOKE_EXPECT_FAIL:-}" ]; then
   echo "result_expected_fail=$NYX_SMOKE_EXPECT_FAIL" >> "$OUT/result.txt"
+  if [ "$RESULT" = "PASS" ] && [ "${NYX_SMOKE_XFAIL_MODE:-strict}" = "flaky" ]; then
+    echo "outcome=xpass-tolerated" >> "$OUT/result.txt"
+    echo "[smoke] ✓ XPASS (tolerated, flaky mode): booted cleanly in ${ELAPSED}s ($ACCEL_NAME); the known"
+    echo "[smoke]   failure '$NYX_SMOKE_EXPECT_FAIL' did not occur this run"
+    [ -n "${GITHUB_ACTIONS:-}" ] && echo "::notice::qemu-smoke: known-flaky failure did not occur this run ($ACCEL_NAME)"
+    exit 0
+  fi
   if [ "$RESULT" = "PASS" ]; then
+    echo "outcome=xpass" >> "$OUT/result.txt"
     echo "[smoke] ✗ XPASS: booted cleanly in ${ELAPSED}s ($ACCEL_NAME), but this run is marked as an expected"
     echo "[smoke]   failure ('$NYX_SMOKE_EXPECT_FAIL'). The bug looks fixed: remove the xfail."
     [ -n "${GITHUB_ACTIONS:-}" ] && echo "::error::qemu-smoke XPASS: expected failure no longer happens; remove the xfail"
     exit 1
   fi
   if grep -aqF -- "$NYX_SMOKE_EXPECT_FAIL" "$SERIAL"; then
+    echo "outcome=xfail" >> "$OUT/result.txt"
     echo "[smoke] ✓ XFAIL: failed as expected ($ACCEL_NAME): '$NYX_SMOKE_EXPECT_FAIL'"
     [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning::qemu-smoke: known failure reproduced ($ACCEL_NAME): $NYX_SMOKE_EXPECT_FAIL"
     exit 0
