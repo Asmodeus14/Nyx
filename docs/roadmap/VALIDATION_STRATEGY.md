@@ -96,7 +96,8 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 | Env | Runs | Pass | Median | Range | Source |
 |---|---|---|---|---|---|
 | E2 TCG, WSL, 16 threads | 10 | **10/10** | **11 s** | 10–12 s | local, 2026-11-29 **[M]** |
-| GitHub `ubuntu-26.04` runner | see the M1-T2 entry in IMPLEMENTATION_LOG | | | | CI **[M]** |
+| GitHub `ubuntu-26.04` runner, TCG (the gate) | 1 | 1/1 | 6 s | — | CI run 46236766482 **[M]** |
+| GitHub `ubuntu-26.04` runner, KVM | 1 | **strict xfail** | — | — | `#GP(0x28)` on `iretq` at about 6 s. See REGRESSION_LOG **[M]** |
 
 **Where the time goes, per marker (local run 6).**
 - **Kernel, ≈ 4 s:** the five kernel markers, ending with `[NVME] multi-block reads verified`.

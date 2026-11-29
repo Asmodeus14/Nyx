@@ -76,7 +76,8 @@ jobs:
       env:
         NYX_SMOKE_ACCEL: tcg
         NYX_SMOKE_OUT: target/qemu-smoke/tcg
-        NYX_SMOKE_TIMEOUT: "180"   # provisional; set to 3x the measured CI median
+        # The timeout is the markers file's 33 s (3x the local median). The first CI run booted in
+        # 6 s (run 46236766482).
       run: bash tools/qemu-smoke.sh
 
     # STRICT EXPECTED FAILURE: on a real CPU (KVM) the kernel takes #GP(0x28) on `iretq` in
