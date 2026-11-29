@@ -4,6 +4,53 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-29: M1-T3 ring-3 boundary self-test suite
+
+**Files.**
+
+| File | Status | What |
+|---|---|---|
+| `tests/boundary/` (`nyx-boundary`) | new | Workspace member; EXCLUDED in host-tests |
+| `apps/init/src/main.rs` | changed | Self-test branch |
+| `Build.sh` | changed | Builds and stages `apps/Boundary.nyx` |
+| `tools/qemu-selftest.sh` | new | The harness |
+| `tools/selftest.xfail` | new | The measured expected-failure list |
+| `tools/qemu-smoke.sh` | changed | `NYX_SMOKE_PART_HOOK`, `NYX_SMOKE_WORK` |
+| `.github/workflows/build.yaml` | changed | The self-test step |
+| `Cargo.toml`, `Cargo.lock` | changed | +1 member, +7 lock lines |
+| `docs/BUILD.md`, `VALIDATION_STRATEGY.md` §4.1 | changed | Docs |
+
+**No kernel source changed.**
+
+**Resolved open questions [M].**
+1. **Path mapping.** The installer writes `/mnt/nvme/<path>` for every initrd file, and an injected `/selftest` on the partition root is visible as `/mnt/nvme/selftest`.
+2. **Partition editing.** No offset I/O is needed. The case file is written with `debugfs` into the bare partition image before it is placed in the disk.
+3. **Power-off.** `sys_power(0)` is called (`[INIT] SELFTEST done, powering off` appears), but the harness does not depend on QEMU exiting. It stops at the RESULT line.
+
+**Results** (local, TCG). These are the acceptance criteria.
+
+| Criterion | Result |
+|---|---|
+| AC1 | `bash tools/qemu-selftest.sh` exits **0**: 14 cases, 0 mismatches, 305 s. 2 full runs gave identical outcomes |
+| AC2 | With B01 removed from the list, the run exits 1 (`UNEXPECTED`). Also, with B13 added to the list it exits 1 (`XPASS`) |
+| AC3 | Per-case times are in VALIDATION_STRATEGY §4.1: 16–31 s |
+
+**Deviations from the spec.**
+- **The xfail list is measured:** B01–B09, B11, B12 and C01. The spec predicted {B01…B12, C01}, but **B10 PASSES under TCG**. That is a false pass: QEMU canonicalises SYSRET's RIP into a user fault. It is documented, and M1-T4 must verify B10 under KVM or on hardware.
+- **Results travel over serial, not ext4.** R12 was resolved in T2: ring-3 `write(1)` reaches serial.
+- **Path:** the case file is `/mnt/nvme/selftest` rather than `/mnt/nvme/etc/selftest`. `etc/` does not exist on a fresh disk before the installer runs.
+- **Packaging:** Boundary is always shipped (inert), not gated by `NYX_SELFTEST=1`. The self-test then runs against the exact image CI builds, with no second build, following the PosixProbe/HelloC precedent.
+- **The canary** is fork, exit(7), wait4, with no exec.
+- **Deferred:** B14, S01 and M01. They are not in the AC1 list; S01 and M01 belong to M2.
+
+**Harness bugs found and fixed during the run.**
+- Disk images on `/mnt/c` made each case take about 400 s. They now live in a Linux temp directory (`NYX_SMOKE_WORK`).
+- The RESULT line was matched only at the start of a line, but kernel trace output is interleaved onto it.
+
+**Known limitation.** `wait4` cannot distinguish a killed child from `exit(0)`, because the kill path sets no exit code (VALIDATION_STRATEGY §4.1).
+
+---
+
 ## 2026-11-29: M1-T2 headless QEMU boot smoke test (PR #10)
 
 **Commits** on `m1/boundary-safety-net`.

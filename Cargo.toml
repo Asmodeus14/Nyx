@@ -89,6 +89,9 @@ members = [
     # every scan, join and radio toggle. The shell is the window server and those calls block in the
     # driver for seconds — see `nyx_api::WifiOp`.
     "apps/wifiagent",
+    # M1-T3 ring-3 boundary self-test (no_std, like apps/init). It is shipped as apps/Boundary.nyx
+    # but inert on a normal boot: init runs it only when /mnt/nvme/selftest exists.
+    "tests/boundary",
 
 ]
 

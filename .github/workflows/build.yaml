@@ -95,6 +95,20 @@ jobs:
         NYX_SMOKE_OUT: target/qemu-smoke/kvm
       run: bash tools/qemu-smoke.sh
 
+    # --- M1-T3: ring-3 boundary self-test --------------------------------------------------------
+    # One boot per case, with hostile syscalls from user mode (VALIDATION_STRATEGY §4). The run is
+    # strict against tools/selftest.xfail: an expected failure that starts passing is red too, so
+    # each fix in M1-T4..T7 must remove its case from that list. TCG, not KVM: some outcomes
+    # depend on the CPU vendor (B10 differs between AMD and Intel), and a strict list must be
+    # deterministic.
+    - name: Ring-3 boundary self-test (TCG, strict xfail)
+      if: always()
+      timeout-minutes: 25
+      env:
+        NYX_SMOKE_ACCEL: tcg
+        NYX_SELFTEST_OUT: target/qemu-selftest
+      run: bash tools/qemu-selftest.sh
+
     # The serial log is the only record of a failing boot. CI images carry no credentials: Build.sh
     # bakes an empty file when quantum-credentials.txt is absent.
     - name: Archive boot smoke-test logs
@@ -106,4 +120,6 @@ jobs:
           target/qemu-smoke/*/serial.log
           target/qemu-smoke/*/qemu.log
           target/qemu-smoke/*/result.txt
+          target/qemu-selftest/summary.txt
+          target/qemu-selftest/*/serial.log
         if-no-files-found: ignore

@@ -12,8 +12,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | **#38** fixed on `m1/boundary-safety-net`, PR pending. **M1-T1 and M1-T2 closed.** Next eligible: M1-T3 |
-| State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) and the flaky-xfail follow-up (PR #11). `master` `127e66d` is green |
+| Current task | **M1-T3**: ready to close. PR #13 is green, and CI matches local (14 outcomes, 0 mismatches, 180 s) |
+| State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) the flaky-xfail follow-up (PR #11) and the STAR fix (PR #12). `master` `595bdd9` is green on both the TCG and KVM boot gates |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
@@ -24,9 +24,9 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | CI fix: image build on ubuntu-26.04 | ✅ merged in PR #9 | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
 | Build fix: `-march=x86-64` for kernel C (AVX #UD) | ✅ merged in PR #10 (`97b7c4f`) | Found by the T2 smoke test |
 | M1-T2 Headless QEMU smoke test | ✅ closed: PRs #10 and #11 merged | All four acceptance criteria met. CI gates on TCG; KVM runs as a known-flaky xfail |
-| KVM `#GP(0x28)` on `iretq` (#38) | 🟢 fixed in `0811c85`, PR pending | STAR SYSRET base lacked RPL 3, so AMD ran user mode with SS `0x28`. 5/5 clean KVM boots; KVM is now a CI gate |
-| M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
-| M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
+| KVM `#GP(0x28)` on `iretq` (#38) | ✅ fixed in `0811c85`, merged in PR #12 | STAR SYSRET base lacked RPL 3, so AMD ran user mode with SS `0x28`. 5/5 clean KVM boots; KVM is now a CI gate |
+| M1-T3 Ring-3 boundary self-tests | 🟢 ready to close (PR #13 green) | xfail measured: B01–B09, B11, B12, C01. B10 is a TCG false pass |
+| M1-T4 SYSCALL/SYSRET hardening | ⏸ next after T3 | Must remove B08 and B09 from the xfail list, and verify B10 under KVM or on hardware |
 | M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
 | M1-T6 User-access layer | ⛔ blocked | Needs T5 (CR0.WP=1) |
 | M1-T7 Validating ELF / execve | ⛔ blocked | Needs T6 |

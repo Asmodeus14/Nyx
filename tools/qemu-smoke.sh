@@ -20,6 +20,8 @@
 #                       AND the serial log contains it; a pass (XPASS) or a different failure exits 1
 #   NYX_SMOKE_XFAIL_MODE   strict (default) | flaky. In flaky mode, for an intermittent bug, a clean
 #                       boot is tolerated too; a DIFFERENT failure still exits 1
+#   NYX_SMOKE_WORK      where the disk images go (default: NYX_SMOKE_OUT). Use a local Linux fs.
+#   NYX_SMOKE_PART_HOOK shell command run before boot with the ext4 partition image as $1
 #   NYX_SMOKE_OUT       output dir; serial.log, qemu.log and result.txt are written here
 #                       (default target/qemu-smoke)
 #
@@ -79,7 +81,9 @@ esac
 ACCEL_NAME=$([ ${#ACCEL[@]} -gt 0 ] && echo KVM || echo TCG)
 
 mkdir -p "$OUT" || die "cannot create $OUT"
-SERIAL=$OUT/serial.log; QLOG=$OUT/qemu.log; DISK=$OUT/nvme.img; PART=$OUT/part.img
+WORK=${NYX_SMOKE_WORK:-$OUT}
+mkdir -p "$WORK" || die "cannot create $WORK"
+SERIAL=$OUT/serial.log; QLOG=$OUT/qemu.log; DISK=$WORK/nvme.img; PART=$WORK/part.img
 rm -f "$SERIAL" "$QLOG" "$DISK" "$PART" "$OUT/result.txt"
 
 # --- 2. NVMe disk: GPT, one Linux-filesystem partition, ext4 without the features lwext4 rejects ---
@@ -93,6 +97,12 @@ mkfs.ext4 -q -F -b 4096 \
   "$PART" 2>/dev/null \
   || mkfs.ext4 -q -F -b 4096 -O ^64bit,^metadata_csum,^huge_file,^dir_nlink,^extra_isize "$PART" \
   || die "mkfs.ext4 failed"   # the fallback is for e2fsprogs too old to know orphan_file / csum_seed
+# Optional pre-boot hook, run with the bare ext4 partition image as $1 before it goes into the disk.
+# tools/qemu-selftest.sh uses it to write /selftest with debugfs. Editing a plain partition image
+# needs no offset I/O.
+if [ -n "${NYX_SMOKE_PART_HOOK:-}" ]; then
+  bash -c "$NYX_SMOKE_PART_HOOK" _ "$PART" || die "NYX_SMOKE_PART_HOOK failed"
+fi
 dd if="$PART" of="$DISK" bs=512 seek=2048 conv=notrunc status=none || die "dd failed"
 rm -f "$PART"
 

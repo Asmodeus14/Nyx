@@ -78,6 +78,36 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 | S01 | 4 processes exchange 10⁵ IPC messages + futex wakes across cores | completes, no panic, heap-used delta < 1 MiB | SEC-09 | xfail until M2 |
 | M01 | 1,000 × (fork → child touches 64 pages → exit → wait) | frames-used returns to its baseline ±64 frames | ARCH-M2/M9 | xfail until M2 |
 
+### 4.1 Recorded outcomes on the current tip (M1-T3, 2026-11-29)
+
+**Run conditions [M].**
+- `tools/qemu-selftest.sh` under TCG, with the image built from the T3 branch.
+- **2 full runs, with identical outcomes.**
+- Each case takes one boot. "Time" covers disk build, boot and case, and for panics the 9–10 s spent capturing the report.
+
+| Case | Outcome | Time | Detail |
+|---|---|---|---|
+| B01 | FAIL | 18–19 s | `read` returned 64: it wrote into the kernel heap at `0x444444440000` |
+| B02 | FAIL | 18 s | `write` returned 64: 64 kernel-image bytes went into the file |
+| B03 | FAIL | 17–18 s | 511 returned 5 after copying to `0xffff900000000000` |
+| B04 | PANIC | 31 s | `KERNEL PAGE FAULT Addr: 0x700000000000` (`interrupts.rs:1027`) |
+| B05 | PANIC | 30–31 s | `VirtAddr::new must not …` (non-canonical `mmap`) |
+| B06 | FAIL | 18 s | `mmap` returned `0xffff910000000000`: it mapped the upper half |
+| B07 | PANIC | 30–31 s | `VirtAddr::new` (`arch_prctl` `SET_FS`) |
+| B08 | PANIC | 31 s | `#NP segment not present err=0xa` (TF survives into the kernel) |
+| B09 | FAIL | 18 s | Forged IOPL=3: `in al,0x61` succeeded |
+| B10 | **PASS (TCG only)** | 18 s | `[SEGFAULT] … 0xffff800000000000`, child killed. **A false pass:** QEMU's SYSRET makes the non-canonical RIP a user fault; Intel silicon takes #GP in ring 0. M1-T4 must verify B10 under KVM or on hardware |
+| B11 | FAIL | 18 s | All 5 malformed ELFs: the caller was gutted (killed), never `ENOEXEC` |
+| B12 | FAIL | 18–19 s | The caller was killed instead of getting `ENOEXEC` |
+| B13 | PASS | 18 s | Canary |
+| C01 | FAIL | 18–20 s | No `[CPU n] CR0=…` lines on serial |
+
+**Run totals:** 305 s for 14 cases, and the canary was `ok` on every boot that did not panic.
+
+**CI [M].** Run 46267599353 (PR #13, `ubuntu-26.04`, TCG) gave the **same 14 outcomes**: 0 mismatches in 180 s, at 10 s per clean case and 19–20 s per panic.
+
+**Harness limitation [V].** The kernel's kill path never sets an exit code, so `wait4` reports a killed child as `exit(0)`. Boundary's children therefore never exit 0 on purpose, and status 0 is read as "killed". A real signal status in `wait4` belongs to M4/M5.
+
 ## 5. Measurement rules
 
 - Record medians over ≥ 10 runs for timings, and state the environment (E2 TCG timings are not hardware

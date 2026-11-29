@@ -1,0 +1,15 @@
+[package]
+name = "nyx-boundary"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# M1-T3 ring-3 boundary self-test (docs/roadmap/VALIDATION_STRATEGY.md §3-4). no_std, like
+# apps/init. Shipped on the image as apps/Boundary.nyx, but inert: only apps/init's self-test
+# branch runs it, and only when /mnt/nvme/selftest exists (tools/qemu-selftest.sh writes it).
+
+[dependencies]
+nyx-api = { path = "../../libs/api" }
+
+[profile.release]
+panic = "abort"

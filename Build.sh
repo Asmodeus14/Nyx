@@ -14,6 +14,9 @@ BUILD_CMD="cargo build --release --target $TARGET_JSON -Z build-std=core,alloc -
 
 echo "[1/7] Building Init Orchestrator (init)..."
 (cd apps/init && $BUILD_CMD)
+# M1-T3 ring-3 boundary self-test. Inert on a normal boot; see tests/boundary and
+# tools/qemu-selftest.sh.
+(cd tests/boundary && $BUILD_CMD)
 
 # ★ The window server, and since Meridian step 20 the only one. `apps/compositor` used to be built
 # here first and shipped by default, with Meridian built beside it and selected by $WINDOW_SERVER —
@@ -107,6 +110,7 @@ mkdir -p build_initrd/apps/QcStudio.nyx
 mkdir -p build_initrd/apps/StdGui.nyx
 mkdir -p build_initrd/apps/Notepad.nyx
 mkdir -p build_initrd/apps/WifiAgent.nyx
+mkdir -p build_initrd/apps/Boundary.nyx
 # The harness writes ONLY inside this scratch directory (probes/mod.rs panics on any path that
 # escapes it). It has to exist up front — mkdir(2) is one of the things being probed.
 mkdir -p build_initrd/apps/PosixProbe.nyx/scratch
@@ -139,6 +143,7 @@ cp target/x86_64-nyx/release/nyx-sysmon build_initrd/apps/SystemMonitor.nyx/run.
 cp target/x86_64-nyx/release/nyx-glcube build_initrd/apps/GlCube.nyx/run.bin
 cp target/x86_64-nyx/release/nyx-imageviewer build_initrd/apps/ImageViewer.nyx/run.bin
 cp target/x86_64-nyx/release/nyx-wifiagent build_initrd/apps/WifiAgent.nyx/run.bin
+cp target/x86_64-nyx/release/nyx-boundary build_initrd/apps/Boundary.nyx/run.bin
 # std-port smoke test binary (built for the x86_64-unknown-nyx std target; workspace-excluded, so
 # its output lives under tests/stdhello/target/, not the root target dir).
 cp tests/stdhello/target/x86_64-unknown-nyx/release/stdhello build_initrd/apps/StdHello.nyx/run.bin 2>/dev/null || true
