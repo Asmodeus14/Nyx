@@ -116,6 +116,10 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 
 Two further checks:
 - **The rollback toggle works.** With `HARDEN_SYSCALL_EXIT=false`, FMASK reads back `0x200`, B08 PANICs again and B09 FAILs again. B10 under TCG is the same false pass as before.
+- **Real CPUs (KVM on CI) [M].** Five runs, all four cases PASS with 0 mismatches.
+  - Hosts: AMD EPYC 9V74 ×2, EPYC 7763 ×2 and **Intel Xeon Platinum 8573C**.
+  - Runs: 46271997491, 46272850326, 46272856118, 46272861805 and 46272867414.
+  - The Intel run is the one that matters for B10: there, SYSRET to a non-canonical RIP would raise #GP in ring 0.
 - **The musl programs pass on the hardened kernel.** `tests/helloc/smoke` is 10/10 and `eventloop` is 13/13, both exit 0. They ran through init's path-exec self-test mode.
 
 **Harness limitation [V].** The kernel's kill path never sets an exit code, so `wait4` reports a killed child as `exit(0)`. Boundary's children therefore never exit 0 on purpose, and status 0 is read as "killed". A real signal status in `wait4` belongs to M4/M5.
