@@ -130,6 +130,25 @@ while :; do
 done
 ELAPSED=$(( $(date +%s) - START ))
 
+# A fail pattern is usually only the FIRST line of a report. The panic handler writes `!!PANIC`
+# lock-free, then paints the red screen, and only then prints `[PANIC] <location + message>`.
+# Killing QEMU on the first line threw the location away. Painting can take many silent seconds
+# under TCG, so a quiet-log heuristic is not enough. Wait for the `[PANIC]` line itself, plus 2 s
+# for its message, for at most 30 s. Other fail patterns get a 5 s quiet window.
+if [[ "$RESULT" == FAIL:*"fail pattern"* ]]; then
+  G0=$(date +%s); last=-1; quiet=0; seen=""
+  for _ in $(seq 1 30); do
+    kill -0 "$QEMU_PID" 2>/dev/null || break
+    if [ -z "$seen" ] && grep -aqF '[PANIC]' "$SERIAL"; then seen=$(date +%s); fi
+    [ -n "$seen" ] && [ $(( $(date +%s) - seen )) -ge 2 ] && break
+    size=$(stat -c %s "$SERIAL" 2>/dev/null || echo 0)
+    if [ "$size" -eq "$last" ]; then quiet=$((quiet + 1)); else quiet=0; last=$size; fi
+    ! grep -aqF '!!PANIC' "$SERIAL" && [ $quiet -ge 5 ] && break
+    sleep 1
+  done
+  echo "[smoke]   (kept the guest running $(( $(date +%s) - G0 ))s after the failure to capture its report)"
+fi
+
 # --- 5. Report --------------------------------------------------------------------------------------
 {
   echo "result=$RESULT"
