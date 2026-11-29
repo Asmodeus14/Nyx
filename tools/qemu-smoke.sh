@@ -16,6 +16,8 @@
 #   NYX_SMOKE_TIMEOUT   seconds before giving up (default: the `timeout:` line in the markers file)
 #   NYX_SMOKE_ACCEL     auto | kvm | tcg      (default auto: KVM when /dev/kvm is writable)
 #   NYX_SMOKE_MARKERS   markers file (default tools/qemu-smoke.markers)
+#   NYX_SMOKE_EXPECT_FAIL  <fixed string>: strict expected failure. Exit 0 only if the boot fails
+#                       AND the serial log contains it; a pass (XPASS) or a different failure exits 1
 #   NYX_SMOKE_OUT       output dir; serial.log, qemu.log and result.txt are written here
 #                       (default target/qemu-smoke)
 #
@@ -157,11 +159,36 @@ fi
   echo "markers_seen=$IDX/${#MARKERS[@]}"
 } > "$OUT/result.txt"
 
+show_tail() {
+  echo "[smoke] last 40 serial lines ($SERIAL):"
+  tail -n 40 "$SERIAL" | tr -d '\000' | sed 's/^/  | /'
+  [ -s "$QLOG" ] && { echo "[smoke] qemu output:"; sed 's/^/  | /' "$QLOG"; }
+}
+
+# Strict expected failure. With NYX_SMOKE_EXPECT_FAIL=<fixed string> the run is EXPECTED to fail,
+# with exactly that string in the serial log. A pass or a different failure exits 1, so a known
+# bug can neither silently disappear (the xfail would go stale) nor change shape unnoticed.
+if [ -n "${NYX_SMOKE_EXPECT_FAIL:-}" ]; then
+  echo "result_expected_fail=$NYX_SMOKE_EXPECT_FAIL" >> "$OUT/result.txt"
+  if [ "$RESULT" = "PASS" ]; then
+    echo "[smoke] ✗ XPASS: booted cleanly in ${ELAPSED}s ($ACCEL_NAME), but this run is marked as an expected"
+    echo "[smoke]   failure ('$NYX_SMOKE_EXPECT_FAIL'). The bug looks fixed: remove the xfail."
+    [ -n "${GITHUB_ACTIONS:-}" ] && echo "::error::qemu-smoke XPASS: expected failure no longer happens; remove the xfail"
+    exit 1
+  fi
+  if grep -aqF -- "$NYX_SMOKE_EXPECT_FAIL" "$SERIAL"; then
+    echo "[smoke] ✓ XFAIL: failed as expected ($ACCEL_NAME): '$NYX_SMOKE_EXPECT_FAIL'"
+    [ -n "${GITHUB_ACTIONS:-}" ] && echo "::warning::qemu-smoke: known failure reproduced ($ACCEL_NAME): $NYX_SMOKE_EXPECT_FAIL"
+    exit 0
+  fi
+  echo "[smoke] ✗ failed DIFFERENTLY from the expected '$NYX_SMOKE_EXPECT_FAIL'"
+  show_tail
+  exit 1
+fi
+
 if [ "$RESULT" = "PASS" ]; then
   echo "[smoke] ✓ all ${#MARKERS[@]} markers in ${ELAPSED}s ($ACCEL_NAME)"
   exit 0
 fi
-echo "[smoke] last 40 serial lines ($SERIAL):"
-tail -n 40 "$SERIAL" | tr -d '\000' | sed 's/^/  | /'
-[ -s "$QLOG" ] && { echo "[smoke] qemu output:"; sed 's/^/  | /' "$QLOG"; }
+show_tail
 exit 1

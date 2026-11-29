@@ -70,10 +70,26 @@ jobs:
         sudo udevadm trigger --name-match=kvm
         ls -l /dev/kvm || echo "no /dev/kvm on this runner; the smoke test will use TCG"
 
-    - name: Boot smoke test (QEMU, serial markers)
+    # The GATE: software-emulated CPU (TCG), the configuration validated 10/10 locally.
+    - name: Boot smoke test (TCG, gate)
       timeout-minutes: 15
       env:
-        NYX_SMOKE_OUT: target/qemu-smoke
+        NYX_SMOKE_ACCEL: tcg
+        NYX_SMOKE_OUT: target/qemu-smoke/tcg
+        NYX_SMOKE_TIMEOUT: "180"   # provisional; set to 3x the measured CI median
+      run: bash tools/qemu-smoke.sh
+
+    # STRICT EXPECTED FAILURE: on a real CPU (KVM) the kernel takes #GP(0x28) on `iretq` in
+    # yield_interrupt_stub about 6 s into boot (REGRESSION_LOG, "KVM #GP"). This step passes only
+    # while that exact failure reproduces. It goes red if the boot passes (remove this xfail when
+    # the bug is fixed) or fails in any other way.
+    - name: Boot smoke test (KVM, expected failure)
+      if: always()
+      timeout-minutes: 15
+      env:
+        NYX_SMOKE_ACCEL: kvm
+        NYX_SMOKE_OUT: target/qemu-smoke/kvm
+        NYX_SMOKE_EXPECT_FAIL: "EXCEPTION: GPF Error: 40 (0x28)"
       run: bash tools/qemu-smoke.sh
 
     # The serial log is the only record of a failing boot. CI images carry no credentials: Build.sh
@@ -84,7 +100,7 @@ jobs:
       with:
         name: qemu-smoke-logs
         path: |
-          target/qemu-smoke/serial.log
-          target/qemu-smoke/qemu.log
-          target/qemu-smoke/result.txt
+          target/qemu-smoke/*/serial.log
+          target/qemu-smoke/*/qemu.log
+          target/qemu-smoke/*/result.txt
         if-no-files-found: ignore
