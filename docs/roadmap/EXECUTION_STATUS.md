@@ -1,0 +1,64 @@
+# Execution status
+
+*Last updated 2026-11-29. Tree: `a0d4a37` plus uncommitted M1-T1 work on branch `terminal-browsing`.*
+
+Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
+- **[V]** verified by reading the code;
+- **[M]** measured by running something;
+- **[A]** assumed, not yet checked.
+
+## Current position
+
+| | |
+|---|---|
+| Milestone | **M1: Boundary Safety Net** |
+| Current task | **M1-T1**: host tests and the duplicate-syscall check in CI |
+| State | Implemented and verified locally. **Not ready to close**: two acceptance criteria need a GitHub Actions run, which needs a commit and push the user has not yet approved |
+| Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
+
+## Tasks
+
+| Task | Status | Notes |
+|---|---|---|
+| M1-T1 Host tests + dup-syscall CI | 🟡 local ✔, CI unverified | See below |
+| M1-T2 Headless QEMU smoke test | ⏸ pending approval | Independent of T1 |
+| M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
+| M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
+| M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
+| M1-T6 User-access layer | ⛔ blocked | Needs T5 (CR0.WP=1) |
+| M1-T7 Validating ELF / execve | ⛔ blocked | Needs T6 |
+| M2–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |
+| Quick items Q-1..Q-5 | ⏸ pending | Isolated changes, not started |
+
+No task is complete. Nothing has been committed.
+
+## M1-T1 acceptance criteria
+
+These come from [IMPLEMENTATION_BACKLOG](IMPLEMENTATION_BACKLOG.md#m1-t1--run-host-tests-and-the-duplicate-syscall-check-in-ci).
+
+| # | Criterion | Status | Evidence |
+|---|---|---|---|
+| 1 | The CI job runs on push and PR | ⚠️ **unverified** | The YAML parses, with triggers `push`, `pull_request` and `workflow_dispatch` **[M]**. The workflow has never run on GitHub |
+| 2 | ≥ 648 passed, 0 failed | ✔ locally | `bash tools/host-tests.sh` gave **723 passed / 0 failed / 1 ignored** on 2026-11-29 **[M]**. The original 10 crates sum to exactly 648 **[M]** |
+| 3 | The dup-arm step exits non-zero on an injected duplicate | ✔ locally | Injected duplicate gives exit 1, and the wrapper propagates it **[M]** (REGRESSION_LOG N1–N9) |
+| 4 | Job wall time ≤ 10 min with cache | ⚠️ **unverified** | Local warm run: host suite 110 s, syscheck 3 s **[M]**. CI timing is unknown |
+| — | Backlog testing strategy: a PR with a broken assertion and one with a duplicate arm both turn CI red | ⚠️ **unverified on CI** | Both are reproduced locally (exit 1) **[M]** |
+
+**To close T1:** commit, push, observe both jobs green, then push a throwaway branch with an injected failure and observe red.
+
+## Test status (2026-11-29, WSL Ubuntu-24.04, nightly-2026-07-01)
+
+| Check | Result |
+|---|---|
+| Host suite | 723 passed, 0 failed, 1 ignored; exit 0 |
+| `nyx-syscheck` own tests | 17 unit + 4 integration, all pass |
+| Syscall table | 140 arms (136 unguarded, 3 guarded, 1 catch-all), 143 distinct numbers, 0 conflicts. An independent regex count agrees |
+| Kernel sources | `interrupts.rs` sha256 `e8e94b61…` unchanged; `git diff nyx-kernel/` empty |
+
+## Remaining risks (T1)
+
+- **The workflow has not run on GitHub.** It may fail on the hosted runner, for example from a cold-cache build time or a missing tool.
+- **Duplicate runs.** For PRs from same-repo branches, `push` and `pull_request` both fire. The concurrency groups differ (`refs/heads/*` vs `refs/pull/*`), so both run. That is harmless but costs minutes.
+- **Some tests pass without running.** Some `nyx-icons-gen` tests skip, and count as passed, when the `Nyx-ui` checkout is absent, and CI lacks it.
+- **Constant detection is a naming heuristic.** UPPER_CASE identifiers are treated as constants and the run fails closed.
+- **No cross-layer check.** Kernel numbers are not compared with `libs/api` or `nyx-std`. That is out of T1 scope.

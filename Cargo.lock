@@ -1920,6 +1920,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyx-syscheck"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn",
+]
+
+[[package]]
 name = "nyx-sysmon"
 version = "0.1.0"
 dependencies = [
