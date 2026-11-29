@@ -7,6 +7,14 @@
 // namespace reader lock can be bypassed. accommon.h does not pull this one in.
 #include "acnamesp.h"
 
+/// One-byte CMOS breadcrumb, readable on the next boot. The only post-mortem field that survives
+/// intact on this machine — see c_stubs.rs (`pub extern "C" fn nyx_mark(v: u8)`).
+///
+/// Declared here, before its first use, rather than next to `nyx_acpi_log` below. A call with no
+/// prior declaration is an implicit declaration, which GCC 14+ rejects as a hard error that `-w`
+/// does not suppress. That broke the image build once ubuntu-latest moved to 26.04.
+extern void nyx_mark(unsigned char v);
+
 // ==========================================
 // 1. WAKE EVERYTHING CALLBACK (LEGACY WIFI)
 // ==========================================
@@ -437,9 +445,7 @@ int acpi_get_system_temp() {
 // In C rather than Rust because they are variadic; ACPICA supplies both `vsnprintf` (utprint.c) and
 // `va_list` (acgcc.h), so there is no libc dependency.
 extern void nyx_acpi_log(const char *s);
-/// One-byte CMOS breadcrumb, readable on the next boot. The only post-mortem field that survives
-/// intact on this machine — see c_stubs.rs.
-extern void nyx_mark(unsigned char v);
+// nyx_mark is declared at the top of the file: it is first called well before this point.
 
 void ACPI_INTERNAL_VAR_XFACE AcpiOsPrintf(const char *Format, ...) {
     va_list args;

@@ -12,16 +12,17 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | **M1-T1**: host tests and the duplicate-syscall check in CI |
-| State | Committed (`79479a4`, `88cb59c`, `ec07a96`) and pushed to `terminal-browsing`. CI is green on the tip and **proven red** on an injected failure. **Ready to close**, pending user sign-off |
+| Current task | **CI fix**: image build on ubuntu-26.04. M1-T1 closed |
+| State | M1-T1 merged to `master` in PR #8. The image build fix is on branch `m1/boundary-safety-net` |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
 
 | Task | Status | Notes |
 |---|---|---|
-| M1-T1 Host tests + dup-syscall CI | 🟢 ready to close | CI green, and red on injection |
-| M1-T2 Headless QEMU smoke test | ⏸ pending approval | Independent of T1 |
+| M1-T1 Host tests + dup-syscall CI | ✅ closed: merged in PR #8 (`90d867c`) | CI green, red on injection, and the `pull_request` trigger observed on PR #8 |
+| CI fix: image build on ubuntu-26.04 | 🟡 fix ready, CI pending | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
+| M1-T2 Headless QEMU smoke test | ⏸ pending approval | Blocked by the image-build fix: the smoke test needs a built image |
 | M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
 | M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
 | M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
@@ -38,7 +39,7 @@ These come from [IMPLEMENTATION_BACKLOG](IMPLEMENTATION_BACKLOG.md#m1-t1--run-ho
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
-| 1 | The CI job runs on push and PR | ✔ push / ⚠️ PR not yet observed | Run [46226385343](https://github.com/Asmodeus14/Nyx/actions/runs/46226385343) on push of `79479a4`: both jobs **success** **[M]**. No `pull_request` event has fired yet |
+| 1 | The CI job runs on push and PR | ✔ push and PR (PR #8) | Run [46226385343](https://github.com/Asmodeus14/Nyx/actions/runs/46226385343) on push of `79479a4`: both jobs **success** **[M]**. No `pull_request` event has fired yet |
 | 2 | ≥ 648 passed, 0 failed | ✔ locally | `bash tools/host-tests.sh` gave **723 passed / 0 failed / 1 ignored** on 2026-11-29 **[M]**. The original 10 crates sum to exactly 648 **[M]** |
 | 3 | The dup-arm step exits non-zero on an injected duplicate | ✔ locally | Injected duplicate gives exit 1, and the wrapper propagates it **[M]** (REGRESSION_LOG N1–N9) |
 | 4 | Job wall time ≤ 10 min with cache | ✔ | First CI run, with a **cold** cache: `syscall-table` 28 s, `host-tests` 82 s **[M]**. The CI log shows `723 passed, 0 failed, 1 ignored` and 140 arms / 143 numbers, the same as local |

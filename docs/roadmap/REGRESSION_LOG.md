@@ -4,7 +4,20 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
-None.
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| ≤ 2026-11-29 | `build.yaml` (the image build) fails on `master`: `custom_acpi.c:206: implicit declaration of function 'nyx_mark'` | Run 46228580469 on unchanged `master` `ddbcfca`; run 46228176416 on PR #8. Last green: 36294465387, 2026-09-27 | Fix on `m1/boundary-safety-net`; awaiting CI on the PR |
+
+**Root cause.** GitHub moved `ubuntu-latest` from 24.04 (runner image 20260920) to **26.04** (20261122). Its GCC (14+) makes implicit function declarations a hard error, which `-w` does not suppress. `nyx_mark` was declared at `custom_acpi.c:442` but first called at line 206. The code did not change; the toolchain under it did.
+
+**Fix.** Move the declaration above its first use. This is a declaration only, with no behaviour change. It matches `c_stubs.rs:661` (`extern "C" fn nyx_mark(v: u8)`).
+
+**Verification so far** [M]:
+- **GCC 14 emulated with gcc-13**, using `build.rs` flags minus `-w`, plus `-Werror=` for `implicit-function-declaration`, `implicit-int`, `int-conversion` and `incompatible-pointer-types`, the diagnostics GCC 14 made errors:
+  - original file: the CI error reproduces;
+  - fixed file: clean;
+  - all 164 ACPICA files and 22 lwext4/wrapper files: clean, so no further error of this class is waiting behind this one.
+- **Local release kernel build:** `cargo build --locked -p nyx-kernel --release --target x86_64-unknown-none` exits 0.
 
 ## Fixed
 
