@@ -12,8 +12,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | **M1-T2**: ready to close, pending review of PR #10. M1-T1 closed |
-| State | M1-T1 is on `master` (PR #8), as is the build fix (PR #9). M1-T2 is on `m1/boundary-safety-net`, in PR #10 |
+| Current task | None in progress. **M1-T1 and M1-T2 closed.** Next: task #38 (KVM #GP) or M1-T3, pending user decision |
+| State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) and the flaky-xfail follow-up (PR #11). `master` `127e66d` is green |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
@@ -22,9 +22,9 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 |---|---|---|
 | M1-T1 Host tests + dup-syscall CI | ✅ closed: merged in PR #8 (`90d867c`) | CI green, red on injection, and the `pull_request` trigger observed on PR #8 |
 | CI fix: image build on ubuntu-26.04 | ✅ merged in PR #9 | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
-| Build fix: `-march=x86-64` for kernel C (AVX #UD) | 🟢 on PR #10 (`97b7c4f`) | Found by the T2 smoke test |
-| M1-T2 Headless QEMU smoke test | 🟢 ready to close: PR #10 green | All four acceptance criteria met. CI gates on TCG; KVM runs as a strict xfail |
-| KVM `#GP(0x28)` on `iretq` | 🔴 open (task #38) | Found by T2. Belongs with M1-T4/T5. Strict xfail in CI |
+| Build fix: `-march=x86-64` for kernel C (AVX #UD) | ✅ merged in PR #10 (`97b7c4f`) | Found by the T2 smoke test |
+| M1-T2 Headless QEMU smoke test | ✅ closed: PRs #10 and #11 merged | All four acceptance criteria met. CI gates on TCG; KVM runs as a known-flaky xfail |
+| KVM `#GP(0x28)` on `iretq` | 🔴 open (task #38) | Found by T2. Intermittent; seen on an AMD EPYC 7763 host. Belongs with M1-T4/T5. Known-flaky xfail in CI |
 | M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
 | M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
 | M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
