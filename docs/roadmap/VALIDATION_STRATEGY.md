@@ -86,6 +86,32 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
   the syscall that sysmon already uses. Identify that syscall in M1-T3; do not add a new one in M1.
 - Never report a hardware result that was not observed on that build stamp.
 
+### 5.1 Recorded: T-smoke boot timing (M1-T2)
+
+**Run conditions.**
+- **Image:** built from `ec29ffe` with `CI=1 ./Build.sh`.
+- **QEMU:** `tools/qemu-smoke.sh`, with a fresh 512 MiB NVMe disk on every run.
+- **Clock:** time starts when QEMU launches, so it includes OVMF.
+
+| Env | Runs | Pass | Median | Range | Source |
+|---|---|---|---|---|---|
+| E2 TCG, WSL, 16 threads | 10 | **10/10** | **11 s** | 10–12 s | local, 2026-11-29 **[M]** |
+| GitHub `ubuntu-26.04` runner | see the M1-T2 entry in IMPLEMENTATION_LOG | | | | CI **[M]** |
+
+**Where the time goes, per marker (local run 6).**
+- **Kernel, ≈ 4 s:** the five kernel markers, ending with `[NVME] multi-block reads verified`.
+- **Disk unpack, ≈ 7 s:** the first-boot installer unpacking the initrd onto the fresh disk.
+- **Userspace, under 1 s:** `[INIT]`, `[SHELL] Meridian online.` and `[UI] frame 1:`.
+
+**Timeout.** `timeout: 33` in `tools/qemu-smoke.markers`, which is 3× the local median.
+
+**Negative checks [M].**
+
+| Injection | Result |
+|---|---|
+| `panic!` before the init process is created (`main.rs:422`) | Fails at **10 s** on `!!PANIC` |
+| `loop {}` at the same place | Fails at the **33 s** timeout, naming the missing marker `[INIT] NyxOS Init Orchestrator Started (PID 1)` |
+
 ## 6. Hardware log (E4)
 
 Create `docs/hardware/TEST_LOG.md` at the first E4 session, with one row per session:
