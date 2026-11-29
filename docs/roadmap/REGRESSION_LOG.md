@@ -4,9 +4,11 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
+None. The entry below is kept for its root cause; it is fixed.
+
 | Since | Regression | Evidence | Status |
 |---|---|---|---|
-| ≤ 2026-11-29 | `build.yaml` (the image build) fails on `master`: `custom_acpi.c:206: implicit declaration of function 'nyx_mark'` | Run 46228580469 on unchanged `master` `ddbcfca`; run 46228176416 on PR #8. Last green: 36294465387, 2026-09-27 | Fix on `m1/boundary-safety-net`; awaiting CI on the PR |
+| ≤ 2026-11-29 | `build.yaml` (the image build) fails on `master`: `custom_acpi.c:206: implicit declaration of function 'nyx_mark'` | Run 46228580469 on unchanged `master` `ddbcfca`; run 46228176416 on PR #8. Last green: 36294465387, 2026-09-27 | **Fixed in `343afb1` (PR #9).** `build` passed on `Image: ubuntu-26.04`, run 46230337384, 6m59s |
 
 **Root cause.** GitHub moved `ubuntu-latest` from 24.04 (runner image 20260920) to **26.04** (20261122). Its GCC (14+) makes implicit function declarations a hard error, which `-w` does not suppress. `nyx_mark` was declared at `custom_acpi.c:442` but first called at line 206. The code did not change; the toolchain under it did.
 

@@ -21,7 +21,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | Task | Status | Notes |
 |---|---|---|
 | M1-T1 Host tests + dup-syscall CI | ✅ closed: merged in PR #8 (`90d867c`) | CI green, red on injection, and the `pull_request` trigger observed on PR #8 |
-| CI fix: image build on ubuntu-26.04 | 🟡 fix ready, CI pending | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
+| CI fix: image build on ubuntu-26.04 | 🟢 green on PR #9 (run 46230337384) | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
 | M1-T2 Headless QEMU smoke test | ⏸ pending approval | Blocked by the image-build fix: the smoke test needs a built image |
 | M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
 | M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
