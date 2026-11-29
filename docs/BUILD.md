@@ -91,6 +91,14 @@ NYX_QEMU_ARGS="-cpu max -smp 4 -m 2048 \
 
 The runner connects QEMU's serial port to stdio, so the kernel log is readable.
 
+**Automated boot check.** `bash tools/qemu-smoke.sh [IMAGE]` runs all of the above headlessly:
+1. It builds a fresh 512 MiB NVMe disk.
+2. It boots the image with `-display none -no-reboot`.
+3. It passes when the serial log contains every marker in `tools/qemu-smoke.markers`, in order.
+4. It fails at once on a `fail:` pattern such as `!!PANIC`, if QEMU exits, or on timeout.
+
+Logs land in `target/qemu-smoke/`, and exit status is 0, 1 or 2 as in the script header. A healthy TCG boot takes about 11 s. CI runs it after every image build.
+
 **Shortcut:** `tools/demo/run-demo.sh` does all of the above — disk image, firmware, flags — and
 serves the display in a browser via noVNC at `http://localhost:6080/`. By default it downloads the
 prebuilt image from the latest GitHub release; `NYX_IMG=target/x86_64-unknown-none/release/nyx-kernel.efi.img`
@@ -156,7 +164,13 @@ toolchain:
 
 Either failing fails the workflow. Neither builds an image or needs QEMU.
 
-`.github/workflows/build.yaml` (push / PR to `master` or `main`): installs the pinned toolchain with
-both targets, installs QEMU + OVMF, runs `./Build.sh` (the runner sees `CI` and skips launching QEMU),
-builds the kernel ELF again as a fallback step, and uploads the kernel, `.img` and `.efi` artifacts.
+`.github/workflows/build.yaml` (push / PR to `master` or `main`) runs these steps:
+1. Installs the pinned toolchain with both targets, and QEMU, OVMF, gdisk and e2fsprogs.
+2. Runs `./Build.sh`. The runner sees `CI` and skips launching QEMU.
+3. Builds the kernel ELF again as a fallback step.
+4. Uploads the kernel, `.img` and `.efi` artifacts.
+5. **Boots the image** with `tools/qemu-smoke.sh`, twice:
+   - **under TCG**, which is the gate;
+   - **under KVM**, as a strict expected failure (`NYX_SMOKE_EXPECT_FAIL`). On a real CPU the kernel currently takes `#GP(0x28)` on `iretq` (REGRESSION_LOG). That step goes red if the boot passes or fails any other way.
+6. Uploads the serial logs as `qemu-smoke-logs`, even on failure.
 `release.yaml` handles releases.

@@ -31,12 +31,12 @@ jobs:
     - name: Cache dependencies
       uses: Swatinem/rust-cache@v2
 
-    # --- ADD THIS STEP ---
-    - name: Install QEMU and OVMF
+    # QEMU + OVMF for the boot smoke test below. gdisk (sgdisk) + e2fsprogs (mkfs.ext4) build the
+    # GPT+ext4 NVMe disk the kernel refuses to boot without.
+    - name: Install QEMU, OVMF and disk tools
       run: |
         sudo apt-get update
-        sudo apt-get install -y qemu-system-x86 ovmf
-    # ---------------------
+        sudo apt-get install -y qemu-system-x86 ovmf gdisk e2fsprogs
 
     - name: Execute System Build.sh
       run: |
@@ -55,3 +55,53 @@ jobs:
           target/*/release/*.img
           target/*/release/*.efi
         if-no-files-found: warn
+
+    # --- M1-T2: headless QEMU boot smoke test ------------------------------------------------------
+    # Runs AFTER the artifacts are archived, so a boot failure never costs the build its binaries.
+    #
+    # KVM: GitHub's hosted Linux runners expose /dev/kvm, but only to root until a udev rule opens
+    # it. If this step does not take effect, tools/qemu-smoke.sh falls back to TCG by itself, and
+    # its timeout already covers TCG. The script prints which accelerator it used.
+    - name: Enable KVM for QEMU
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+          | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+        ls -l /dev/kvm || echo "no /dev/kvm on this runner; the smoke test will use TCG"
+
+    # The GATE: software-emulated CPU (TCG), the configuration validated 10/10 locally.
+    - name: Boot smoke test (TCG, gate)
+      timeout-minutes: 15
+      env:
+        NYX_SMOKE_ACCEL: tcg
+        NYX_SMOKE_OUT: target/qemu-smoke/tcg
+        # The timeout is the markers file's 33 s (3x the local median). The first CI run booted in
+        # 6 s (run 46236766482).
+      run: bash tools/qemu-smoke.sh
+
+    # STRICT EXPECTED FAILURE: on a real CPU (KVM) the kernel takes #GP(0x28) on `iretq` in
+    # yield_interrupt_stub about 6 s into boot (REGRESSION_LOG, "KVM #GP"). This step passes only
+    # while that exact failure reproduces. It goes red if the boot passes (remove this xfail when
+    # the bug is fixed) or fails in any other way.
+    - name: Boot smoke test (KVM, expected failure)
+      if: always()
+      timeout-minutes: 15
+      env:
+        NYX_SMOKE_ACCEL: kvm
+        NYX_SMOKE_OUT: target/qemu-smoke/kvm
+        NYX_SMOKE_EXPECT_FAIL: "EXCEPTION: GPF Error: 40 (0x28)"
+      run: bash tools/qemu-smoke.sh
+
+    # The serial log is the only record of a failing boot. CI images carry no credentials: Build.sh
+    # bakes an empty file when quantum-credentials.txt is absent.
+    - name: Archive boot smoke-test logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: qemu-smoke-logs
+        path: |
+          target/qemu-smoke/*/serial.log
+          target/qemu-smoke/*/qemu.log
+          target/qemu-smoke/*/result.txt
+        if-no-files-found: ignore

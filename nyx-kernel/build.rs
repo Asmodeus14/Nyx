@@ -33,7 +33,13 @@ fn main() {
     let mut build = cc::Build::new();
 
     build.warnings(false);
-    build.flag_if_supported("-w"); 
+    build.flag_if_supported("-w");
+    // Baseline x86-64 ISA. Never let the host compiler's default choose it. Ubuntu 26.04's GCC
+    // defaults to a level with AVX, so ACPICA came out full of VEX instructions (`vpxor` in
+    // AcpiUtInitGlobals). The kernel never enables AVX (XCR0), so the first one raised #UD and
+    // panicked 2 s into boot. Every CI image built on that runner was unbootable, and only the
+    // M1-T2 boot smoke test noticed.
+    build.flag("-march=x86-64");
 
     let dirs = vec![
         "acpica-core/dispatcher",
@@ -130,6 +136,8 @@ fn main() {
         .flag("-nostdlib")
         .flag("-fno-builtin")
         .flag("-mno-red-zone")
+        // Baseline ISA, for the same reason as the ACPICA block above (no AVX in the kernel).
+        .flag("-march=x86-64")
         // STRIP UBUNTU'S LINUX SECURITY WRAPPERS
         .flag("-fno-stack-protector") 
         .flag("-U_FORTIFY_SOURCE")    

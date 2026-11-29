@@ -4,6 +4,66 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-29: M1-T2 headless QEMU boot smoke test (PR #10)
+
+**Commits** on `m1/boundary-safety-net`.
+
+| Commit | Change |
+|---|---|
+| `77c62f8` | The script, markers and `build.yaml` steps |
+| `97b7c4f` | `-march=x86-64` build fix. A separate regression, found by this task |
+| `13f9785` | Keep the guest running until the `[PANIC]` report is written |
+| `35d02c3` | Gate on TCG; KVM as a strict xfail |
+| this commit | Docs, and drop the provisional CI timeout |
+
+**Files.**
+- `tools/qemu-smoke.sh` (new)
+- `tools/qemu-smoke.markers` (new): 9 markers recorded from a real boot, plus 6 `fail:` patterns
+- `.github/workflows/build.yaml`
+- `nyx-kernel/build.rs`: build flags only
+- `docs/BUILD.md`
+- `docs/roadmap/VALIDATION_STRATEGY.md` §5.1
+
+No kernel *source* changed.
+
+**Local** (WSL Ubuntu-24.04, QEMU 8.2.2, TCG, 16 threads).
+- `CI=1 ./Build.sh`: exit 0, 321 s.
+- 10 runs of `bash tools/qemu-smoke.sh`: **10/10 pass**, median 11 s (range 10–12 s), so the timeout is 33 s.
+- Injected `panic!` at `main.rs:422`: exit 1 at 10 s. After `13f9785` the report reads `panicked at nyx-kernel/src/main.rs:422:5: M1-T2 smoke-test injected panic`.
+- Injected `loop {}`: exit 1 at the 33 s timeout, naming `[INIT] NyxOS Init Orchestrator Started (PID 1)`.
+- Expected-failure mode:
+
+  | Case | Exit |
+  |---|---|
+  | Clean boot (XPASS) | 1 |
+  | Matching failure | 0 |
+  | Different panic | 1 |
+  | Hang | 1 |
+
+- `main.rs` was byte-identical after every injection.
+
+**CI** (`ubuntu-26.04`).
+
+| Run | What it showed |
+|---|---|
+| 46233054514 | The first run panicked with **#UD (AVX)**. Diagnosed and fixed by `97b7c4f` |
+| 46234079330 | After the fix, the boot gets past ACPI; next failure is **#GP(0x28)** under KVM. Its location was only visible after `13f9785` (run 46235744577) |
+| 46235744631 | Throwaway branch with an injected panic: red, location reported |
+| 46235750791 | Throwaway branch with an injected hang: red at the 33 s timeout |
+| 46236766482 | **PR green.** TCG gate passes all 9 markers in 6 s; the KVM step reports `XFAIL` as expected |
+
+Both throwaway branches were deleted afterwards.
+
+**Acceptance criteria.**
+1. 10/10 local runs pass: ✔
+2. A CI job passes on the tip: ✔ (TCG gate)
+3. An injected panic and an injected hang each fail within the timeout, both locally and on CI: ✔
+4. The median is recorded in VALIDATION_STRATEGY: ✔
+
+**Deviation.** The spec assumed one accelerator. CI gates on TCG because a real-CPU (KVM) boot exposes an open kernel bug (task #38). KVM runs as a strict xfail, so the bug cannot vanish or change unnoticed.
+
+---
+
 ## 2026-11-29: M1-T1 red-CI check, and the `--no-fail-fast` fix
 
 1. **First red run.** The throwaway branch `ci-red-check-tmp` was built from a worktree, so the main tree was not touched. It carried a duplicate `10 =>` arm and a `tools/syscheck/tests/zz_ci_red_check.rs` with `assert_eq!(1, 2)`. Run [46226875885](https://github.com/Asmodeus14/Nyx/actions/runs/46226875885): both jobs failed.

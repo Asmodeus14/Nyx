@@ -4,7 +4,52 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
-None. The entry below is kept for its root cause; it is fixed.
+### KVM #GP: kernel takes #GP(0x28) on `iretq` in `yield_interrupt_stub` on a real CPU (found by M1-T2)
+
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| Unknown. Not a regression of this work; first observable once CI could boot under KVM | Clean build under KVM: `[INIT] … (PID 1)` and `[Thermal] … Online` print, then `EXCEPTION: GPF Error: 40 (0x28)` at `IP 0x1454932`, which is the `iretq` in `yield_interrupt_stub` (handler `interrupts.rs:750`) | CI run 46235744577. Under TCG the same tree boots 10/10 locally, and 1/1 on CI (run 46236766482) | **OPEN** (task #38). CI runs it as a **strict xfail** (`NYX_SMOKE_EXPECT_FAIL`), so it turns red when it is fixed or changes |
+
+**What is known [V/M].**
+- Selector `0x28` is GDT entry 5, user data (the SYSRET SS); user frames use SS `0x2B` and CS `0x33`.
+- The GDTs in `main.rs` and `gdt.rs` have the same layout.
+- The faulting `iretq` follows the stub's `testq $3, 8(%rsp)` / `swapgs` sequence.
+
+**Not yet known [A].**
+- Which task's frame it is, and which field the CPU rejects. A ring-0 return with SS `0x2B` would raise exactly this error code.
+- Why TCG accepts it. TCG does not enforce every `iretq` check a real CPU does.
+
+This is privilege-boundary work, in M1-T4/T5 territory.
+
+**Reproducing it** needs KVM. Locally that means adding the user to the `kvm` group, a user decision. Otherwise, use CI.
+
+### Fixed: CI-built kernels #UD at boot, from AVX in ubuntu-26.04's GCC (found by M1-T2)
+
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| The ubuntu-26.04 runner switch (≤ 2026-11-29) | Every CI-built image panics about 2 s into boot: `EXCEPTION: INVALID OPCODE (#UD)` at `0x150e825` in `AcpiUtInitGlobals` (`vpxor %xmm0,%xmm0,%xmm0`) | First smoke-test CI run 46233054514 (PR #10). The same panic reproduces under **local TCG** with that run's artifact, so it is the build, not KVM | **Fixed in `97b7c4f`.** CI kernel has 0 VEX instructions; the TCG boot passes on CI (run 46236766482) |
+
+**Root cause.**
+- ubuntu-26.04's GCC defaults to an ISA level with AVX. The CI kernel ELF has **1250** VEX-encoded instructions; the same tree built locally with gcc-13 has **0**.
+- The kernel never enables AVX in XCR0, so the first VEX instruction raises #UD.
+- PR #9's green `build` proved only that the image compiles. Nothing booted it until M1-T2.
+
+**Impact.** Release v0.1.0 (2026-09-23, ubuntu-24.04) is unaffected. Any release built on CI since the switch would not boot.
+
+**Fix.** Add `-march=x86-64` (the baseline ISA) to both `cc::Build` blocks in `nyx-kernel/build.rs`: ACPICA, and lwext4 with its wrapper. It is a build flag only; no code changes.
+
+**Verification so far [M].**
+
+| Check | Result |
+|---|---|
+| gcc-13 with `-march=x86-64-v3` on `utinit.c` | 23 VEX instructions |
+| `… -march=x86-64-v3 -march=x86-64` | 0. A later `-march` overrides an AVX default |
+| Rebuilt local kernel | 0 VEX instructions |
+| Smoke test | Passes in 11 s |
+
+### Earlier, fixed
+
+The entry below is kept for its root cause; it is fixed.
 
 | Since | Regression | Evidence | Status |
 |---|---|---|---|

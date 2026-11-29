@@ -12,8 +12,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | **CI fix**: image build on ubuntu-26.04. M1-T1 closed |
-| State | M1-T1 merged to `master` in PR #8. The image build fix is on branch `m1/boundary-safety-net` |
+| Current task | **M1-T2**: ready to close, pending review of PR #10. M1-T1 closed |
+| State | M1-T1 is on `master` (PR #8), as is the build fix (PR #9). M1-T2 is on `m1/boundary-safety-net`, in PR #10 |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
@@ -21,8 +21,10 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | Task | Status | Notes |
 |---|---|---|
 | M1-T1 Host tests + dup-syscall CI | ✅ closed: merged in PR #8 (`90d867c`) | CI green, red on injection, and the `pull_request` trigger observed on PR #8 |
-| CI fix: image build on ubuntu-26.04 | 🟢 green on PR #9 (run 46230337384) | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
-| M1-T2 Headless QEMU smoke test | ⏸ pending approval | Blocked by the image-build fix: the smoke test needs a built image |
+| CI fix: image build on ubuntu-26.04 | ✅ merged in PR #9 | `nyx_mark` declaration order in `custom_acpi.c`; see REGRESSION_LOG |
+| Build fix: `-march=x86-64` for kernel C (AVX #UD) | 🟢 on PR #10 (`97b7c4f`) | Found by the T2 smoke test |
+| M1-T2 Headless QEMU smoke test | 🟢 ready to close: PR #10 green | All four acceptance criteria met. CI gates on TCG; KVM runs as a strict xfail |
+| KVM `#GP(0x28)` on `iretq` | 🔴 open (task #38) | Found by T2. Belongs with M1-T4/T5. Strict xfail in CI |
 | M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
 | M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
 | M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
