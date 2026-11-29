@@ -104,6 +104,8 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 
 **Run totals:** 305 s for 14 cases, and the canary was `ok` on every boot that did not panic.
 
+**CI [M].** Run 46267599353 (PR #13, `ubuntu-26.04`, TCG) gave the **same 14 outcomes**: 0 mismatches in 180 s, at 10 s per clean case and 19–20 s per panic.
+
 **Harness limitation [V].** The kernel's kill path never sets an exit code, so `wait4` reports a killed child as `exit(0)`. Boundary's children therefore never exit 0 on purpose, and status 0 is read as "killed". A real signal status in `wait4` belongs to M4/M5.
 
 ## 5. Measurement rules
