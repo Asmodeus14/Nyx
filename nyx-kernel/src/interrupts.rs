@@ -671,7 +671,19 @@ lazy_static! {
         idt.alignment_check.set_handler_fn(alignment_check_handler);        // 17 #AC
         idt.stack_segment_fault.set_handler_fn(stack_segment_handler);      // 12 #SS
         idt.segment_not_present.set_handler_fn(segment_not_present_handler);// 11 #NP
-        
+
+        // M1-T5: the last architectural gaps. Each of these vectors had no gate, so they arrived
+        // as #NP or escalated to #DF. Each runs on its own per-core IST stack (gdt.rs).
+        unsafe {
+            idt.debug.set_handler_fn(debug_handler)                          // 1  #DB
+                .set_stack_index(gdt::DEBUG_IST_INDEX);
+            idt.non_maskable_interrupt.set_handler_fn(nmi_handler)           // 2  NMI
+                .set_stack_index(gdt::NMI_IST_INDEX);
+            idt.machine_check.set_handler_fn(machine_check_handler)          // 18 #MC
+                .set_stack_index(gdt::MACHINE_CHECK_IST_INDEX);
+        }
+        idt[0xFF].set_handler_fn(spurious_interrupt_handler);               // APIC spurious (SVR)
+
         unsafe {
             idt[0x40].set_handler_addr(VirtAddr::new(timer_interrupt_stub as *const () as u64));
             idt[0x41].set_handler_addr(VirtAddr::new(yield_interrupt_stub as *const () as u64));
@@ -858,6 +870,65 @@ fatal_user_exception!(bound_range_handler,           "#BR bound range exceeded")
 fatal_user_exception!(alignment_check_handler,       "#AC alignment check", err);
 fatal_user_exception!(stack_segment_handler,         "#SS stack segment fault", err);
 fatal_user_exception!(segment_not_present_handler,   "#NP segment not present", err);
+// M1-T5: #DB had no gate, so a debug trap surfaced as #NP(err 0xa, "vector 1 not present"). It is
+// now its own vector, on its own IST stack. From user mode (e.g. TF set; M1-T3 case B08) it kills
+// the process; from the kernel it panics, labelled "#DB".
+fatal_user_exception!(debug_handler,                 "#DB debug");
+
+/// Set by the panic and fatal-screen paths BEFORE they NMI every other core (M1-T5). An NMI that
+/// sees it halts that core for good, so nothing else runs, writes the scanout or prints after a
+/// panic.
+pub static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// NMI (vector 2), on IST2. Lock-free throughout: an NMI can interrupt ANY code, including code
+/// that holds the serial lock, the heap lock or the scheduler.
+extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    let apic = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
+    if PANIC_IN_PROGRESS.load(core::sync::atomic::Ordering::SeqCst) {
+        crate::serial::bc("\n!NMI-HALT apic=");
+        crate::serial::bc_hex(apic);
+        crate::serial::bc("\n");
+        loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
+    }
+    crate::serial::bc("\n!NMI (no panic in progress; ignored) apic=");
+    crate::serial::bc_hex(apic);
+    crate::serial::bc("\n");
+}
+
+/// #MC (vector 18), on IST3. Dump every bank whose STATUS has VAL (bit 63) set, then panic. The
+/// banks are MCi_STATUS = 0x401 + 4*i, with ADDR at +1 and MISC at +2, i < MCG_CAP[7:0]. CR4.MCE
+/// is set in init_syscalls only when CPUID reports MCE, and the MSRs are read only when it reports
+/// MCA.
+extern "x86-interrupt" fn machine_check_handler(frame: InterruptStackFrame) -> ! {
+    crate::serial::bc("\n!!MACHINE CHECK ip=");
+    crate::serial::bc_hex(frame.instruction_pointer.as_u64());
+    crate::serial::bc("\n");
+    let mca = unsafe { core::arch::x86_64::__cpuid(1).edx } & (1 << 14) != 0;
+    if mca {
+        use x86_64::registers::model_specific::Msr;
+        let banks = unsafe { Msr::new(0x179).read() } & 0xFF;
+        for i in 0..banks as u32 {
+            let status = unsafe { Msr::new(0x401 + 4 * i).read() };
+            if status & (1 << 63) != 0 {
+                crate::serial::bc(" MC bank ");
+                crate::serial::bc_hex(i as u64);
+                crate::serial::bc(" STATUS=");
+                crate::serial::bc_hex(status);
+                if status & (1 << 58) != 0 { // ADDRV
+                    crate::serial::bc(" ADDR=");
+                    crate::serial::bc_hex(unsafe { Msr::new(0x402 + 4 * i).read() });
+                }
+                crate::serial::bc("\n");
+            }
+        }
+    }
+    crate::postmortem::mark_why(crate::postmortem::WHY_PANIC, frame.instruction_pointer.as_u64());
+    panic!("EXCEPTION: #MC MACHINE CHECK\nIP: {:#x}", frame.instruction_pointer.as_u64());
+}
+
+/// The APIC spurious vector (SVR = 0x1FF, so vector 0xFF). It had no gate. A spurious interrupt
+/// is not in service, so it must NOT get an EOI: return and do nothing.
+extern "x86-interrupt" fn spurious_interrupt_handler(_frame: InterruptStackFrame) {}
 
 /// Tear down the currently-running user process (close FDs, shred its address space, mark Zombie) and
 /// hlt-loop until the scheduler switches away. Shared by the page-fault, #GP, and #UD handlers so a
@@ -1471,6 +1542,9 @@ pub fn init_syscalls() {
         }
 
         cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
+        // CR4.MCE: deliver machine checks to the #MC handler. With MCE clear, a machine check SHUTS
+        // the core down. The BSP had it from firmware; the APs did not (inherited CR4=0x20).
+        if core::arch::x86_64::__cpuid(1).edx & (1 << 7) != 0 { cr4 |= 1 << 6; }
         // SMEP: the kernel can no longer EXECUTE a user page. Only set it where CPUID reports it.
         // SMAP stays off until M2 (the remaining user-access conversions).
         let smep_supported = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 7) != 0;

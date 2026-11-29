@@ -6,7 +6,14 @@ use x86_64::registers::model_specific::KernelGsBase;
 use x86_64::structures::DescriptorTablePointer;
 use x86_64::PrivilegeLevel;
 
-pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+// IST slots (M1-T5). Every core gets its OWN stack for each, from allocate_kernel_stack, which
+// leaves an unmapped guard page between stacks. Before T5 there was one `static mut DF_STACK`
+// shared by every core's TSS, so two cores double-faulting at once ran on the same stack.
+pub const DOUBLE_FAULT_IST_INDEX: u16 = 0; // IST1
+pub const NMI_IST_INDEX: u16 = 1;          // IST2: an NMI can land on a corrupt or partly switched stack
+pub const MACHINE_CHECK_IST_INDEX: u16 = 2;// IST3
+pub const DEBUG_IST_INDEX: u16 = 3;        // IST4
+const IST_STACK_PAGES: usize = 5;
 
 pub struct PerCoreGdt {
     pub tss: &'static TaskStateSegment,
@@ -24,13 +31,11 @@ pub fn create_per_core_gdt(rsp0_stack_top: u64) -> PerCoreGdt {
     // 1. Set RSP0: The dedicated Ring 0 stack for this specific core
     tss.privilege_stack_table[0] = VirtAddr::new(rsp0_stack_top);
     
-    // 🚨 THE FIX: We MUST configure the Double Fault IST!
-    // Without this, any stack corruption throws a silent Triple Fault and hangs!
-    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
-        const STACK_SIZE: usize = 4096 * 5;
-        static mut DF_STACK: [u8; STACK_SIZE] = [0; STACK_SIZE];
-        VirtAddr::from_ptr(unsafe { &DF_STACK }) + STACK_SIZE
-    };
+    // IST stacks, one set PER CORE. Without a #DF IST, stack corruption is a silent triple fault.
+    for idx in [DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX, MACHINE_CHECK_IST_INDEX, DEBUG_IST_INDEX] {
+        tss.interrupt_stack_table[idx as usize] =
+            VirtAddr::new(crate::memory::allocate_kernel_stack(IST_STACK_PAGES));
+    }
     
     // 🚨 MEMORY SAFETY: Leak the Box so it has a permanent &'static lifetime.
     let tss_ref: &'static TaskStateSegment = Box::leak(tss);
