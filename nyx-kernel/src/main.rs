@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod apic;
 pub mod ioapic;
 pub mod smp;
+pub mod mtrr;
 pub mod percpu;
 pub mod time;
 pub mod rtc;
@@ -496,9 +497,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     interrupts::init_syscalls();
     unsafe { percpu.user_rsp = stack_top; } 
     unsafe {
+        // SMAP stays OFF until M2: many syscall arms still touch user memory directly, with no
+        // stac/clac. SMEP is no longer cleared here. init_syscalls() above set it on this core,
+        // and sets it on every AP (M1-T5, toggle `interrupts::ENABLE_SMEP`).
         let mut cr4 = Cr4::read();
         cr4.remove(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
-        cr4.remove(Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION);
         Cr4::write(cr4);
     }
 

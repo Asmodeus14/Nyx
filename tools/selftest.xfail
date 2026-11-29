@@ -12,6 +12,7 @@
 #                  also checked under KVM on CI (build.yaml), where SYSRET semantics are the real
 #                  CPU's.
 #   B13            the canary.
+#   C01            fixed by M1-T5 (CR0 baseline + SMEP on every core, per-core read-back line).
 
 B01   # FAIL  read() wrote 64 bytes into the kernel heap (0x444444440000)       -> M1-T6
 B02   # FAIL  write() leaked 64 kernel-image bytes into a file                   -> M1-T6
@@ -22,4 +23,3 @@ B06   # FAIL  mmap mapped a kernel upper-half address for the user              
 B07   # PANIC arch_prctl(SET_FS, non-canonical): VirtAddr::new panic             -> M1-T6
 B11   # FAIL  all 5 malformed ELFs: execve gutted the caller (killed)            -> M1-T7
 B12   # FAIL  p_offset+p_filesz past EOF: the caller was killed, not ENOEXEC     -> M1-T7
-C01   # FAIL  no per-core "[CPU n] CR0=.. CR4=.. MTRRdef=.. PAT=.." lines        -> M1-T5

@@ -9,6 +9,9 @@ static TRAMPOLINE_BYTES: &[u8] = include_bytes!("trampoline.bin");
 
 pub fn init_aps(apic_ids: &[u32]) {
     crate::vga_println!("[SMP] Preparing to wake {} Application Processors...", apic_ids.len() - 1);
+    // M1-T5: snapshot the BSP's MTRRs/PAT BEFORE any AP runs. Each AP copies them in
+    // init_syscalls. INIT-SIPI leaves an AP with its MTRRs disabled (measured: MTRRdef=0).
+    crate::mtrr::capture_bsp();
 
     let trampoline_phys = 0x8000_u64; 
     let trampoline_virt = phys_to_virt(trampoline_phys).expect("Failed to map trampoline");

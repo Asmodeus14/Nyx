@@ -1441,16 +1441,54 @@ pub fn init_syscalls() {
     KERNEL_CR3.store(cr3, Ordering::SeqCst);
 
     unsafe {
+        let apic_id = core::arch::x86_64::__cpuid(1).ebx >> 24;
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 &= !(1 << 2); 
-        cr0 |= (1 << 1) | (1 << 5); 
-        core::arch::asm!("mov cr0, {}", in(reg) cr0);
-
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
-        cr4 |= (1 << 9) | (1 << 10); 
+        // Evidence for M1-T5: what the firmware / AP trampoline left behind, BEFORE any change.
+        crate::serial_println!("[CPU {}] inherited CR0={:#x} CR4={:#x}", apic_id, cr0, cr4);
+
+        // APs only, and BEFORE caches are enabled: copy the BSP's MTRRs and PAT. INIT-SIPI left
+        // them disabled (MTRRdef=0, so all memory was uncached). See mtrr.rs.
+        let mtrr_synced = AP_CR0_FIX && crate::mtrr::apply_to_this_core();
+
+        if AP_CR0_FIX {
+            // Every core, BSP included (this runs on each). An AP leaves INIT with CD=NW=1 (caches
+            // off) and WP=0. WP=0 lets the kernel write through read-only (CoW) user mappings
+            // without faulting.
+            cr0 = (cr0 | CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG)
+                & !(CR0_CD | CR0_NW | CR0_EM | CR0_TS);
+        } else {
+            cr0 &= !CR0_EM;
+            cr0 |= CR0_MP | CR0_NE;
+        }
+        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+        if AP_CR0_FIX && cr0 & CR0_CD == 0 {
+            // Caches were just enabled on this core. Flush anything cached while CD=1, the way the
+            // SDM's cache-enable sequence ends.
+            core::arch::asm!("wbinvd", options(nostack));
+        }
+
+        cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
+        // SMEP: the kernel can no longer EXECUTE a user page. Only set it where CPUID reports it.
+        // SMAP stays off until M2 (the remaining user-access conversions).
+        let smep_supported = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 7) != 0;
+        if ENABLE_SMEP && smep_supported { cr4 |= CR4_SMEP; } else { cr4 &= !CR4_SMEP; }
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
+
+        // The per-core read-back M1-T3 case C01 checks: CD=0, NW=0, WP=1, SMEP=1, and MTRRdef/PAT
+        // equal to the BSP's (Intel SDM Vol. 3A §12.11.8). The MSRs are read only when CPUID says
+        // they exist.
+        let mut cr0_now: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0_now);
+        let mut cr4_now: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4_now);
+        let edx1 = core::arch::x86_64::__cpuid(1).edx;
+        let mtrr_def = if edx1 & (1 << 12) != 0 { Msr::new(0x2FF).read() } else { 0 };
+        let pat = if edx1 & (1 << 16) != 0 { Msr::new(0x277).read() } else { 0 };
+        crate::serial_println!("[CPU {}] CR0={:#x} CR4={:#x} MTRRdef={:#x} PAT={:#x} (smep_cpuid={}, mtrr_synced={})",
+            apic_id, cr0_now, cr4_now, mtrr_def, pat, smep_supported, mtrr_synced);
 
         Efer::update(|flags| *flags |= EferFlags::SYSTEM_CALL_EXTENSIONS);
 
@@ -1489,6 +1527,24 @@ pub fn init_syscalls() {
 /// one line (FMASK = IF only, sigreturn RFLAGS unsanitised, no canonical-RIP check on exit). The
 /// `cld` in the entry stub is unconditional, because it cannot change any correct behaviour.
 pub const HARDEN_SYSCALL_EXIT: bool = true;
+
+/// M1-T5 toggles. `AP_CR0_FIX` sets CR0 to the long-mode baseline on every core: caches on
+/// (CD=NW=0), WP=1, x87/SSE native (NE, MP, ET), no EM/TS. `ENABLE_SMEP` sets CR4.SMEP wherever
+/// CPUID has it. Set either to false to roll that part back on its own.
+pub const AP_CR0_FIX: bool = true;
+pub const ENABLE_SMEP: bool = true;
+
+const CR0_PE: u64 = 1 << 0;
+const CR0_MP: u64 = 1 << 1;
+const CR0_EM: u64 = 1 << 2;
+const CR0_TS: u64 = 1 << 3;
+const CR0_ET: u64 = 1 << 4;
+const CR0_NE: u64 = 1 << 5;
+const CR0_WP: u64 = 1 << 16;
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
+const CR0_PG: u64 = 1 << 31;
+const CR4_SMEP: u64 = 1 << 20;
 
 /// IF | TF | DF | IOPL | NT | AC = 0x200 | 0x100 | 0x400 | 0x3000 | 0x4000 | 0x40000.
 pub const SYSCALL_FMASK: u64 = 0x47700;
