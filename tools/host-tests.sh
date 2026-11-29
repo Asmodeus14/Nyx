@@ -100,7 +100,9 @@ tally() { # $1 = unit name, $2 = exit status; reads "test result:" lines from $L
 
 for p in "${TESTED[@]}"; do
   gh_group "cargo test -p $p"
-  cargo test --locked -p "$p" 2>&1 | tee "$LOG"
+  # --no-fail-fast: without it cargo stops at a crate's first failing test binary, so later
+  # binaries never run and the tally undercounts failures (seen on CI run 46226875885).
+  cargo test --locked --no-fail-fast -p "$p" 2>&1 | tee "$LOG"
   status=${PIPESTATUS[0]}
   gh_endgroup
   tally "$p" "$status"
