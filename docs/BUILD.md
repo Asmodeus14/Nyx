@@ -170,7 +170,9 @@ Either failing fails the workflow. Neither builds an image or needs QEMU.
 3. Builds the kernel ELF again as a fallback step.
 4. Uploads the kernel, `.img` and `.efi` artifacts.
 5. **Boots the image** with `tools/qemu-smoke.sh`, twice:
-   - **under TCG**, which is the gate;
-   - **under KVM**, as a strict expected failure (`NYX_SMOKE_EXPECT_FAIL`). On a real CPU the kernel currently takes `#GP(0x28)` on `iretq` (REGRESSION_LOG). That step goes red if the boot passes or fails any other way.
+   - **under TCG**;
+   - **under KVM**, on the runner's real CPU, which is a mix of AMD EPYC and Intel Xeon.
+
+   Both are gates. KVM catches vendor differences that TCG does not model: it found the AMD-only STAR/SYSRET `#GP` (REGRESSION_LOG).
 6. Uploads the serial logs as `qemu-smoke-logs`, even on failure.
 `release.yaml` handles releases.
