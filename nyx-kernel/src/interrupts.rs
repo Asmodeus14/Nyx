@@ -880,14 +880,39 @@ fatal_user_exception!(debug_handler,                 "#DB debug");
 /// panic.
 pub static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Stop every other core, once, at the start of a fatal path (M1-T5). Called from the panic handler
+/// and from `trigger_rsod`. Set the flag FIRST, then NMI the others: each one halts in
+/// `nmi_handler`. Only the first caller sends the IPI, so a panic inside a panic does not
+/// re-broadcast. Lock-free.
+pub fn halt_other_cores() {
+    use core::sync::atomic::Ordering;
+    if !PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        crate::apic::send_nmi_all_others();
+        // Give the NMIs a moment to land (bounded spin; no timer is trustworthy here), then "bust"
+        // the serial lock. A core halted mid-print would otherwise hold it forever, and the
+        // `[PANIC] <file:line>` report after this would deadlock, losing the one line that says
+        // where. Worst case after busting: two lines interleave.
+        for _ in 0..2_000_000u32 { core::hint::spin_loop(); }
+        unsafe { crate::serial::SERIAL1.force_unlock(); }
+    }
+}
+
 /// NMI (vector 2), on IST2. Lock-free throughout: an NMI can interrupt ANY code, including code
 /// that holds the serial lock, the heap lock or the scheduler.
 extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
     let apic = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
     if PANIC_IN_PROGRESS.load(core::sync::atomic::Ordering::SeqCst) {
+        // Every other core arrives here at the same instant, and bc() writes byte by byte, so the
+        // lines interleaved into garbage on the first run. Take turns with a lock-free flag. The
+        // spin is bounded, so a wedged holder can cost at most a mangled line, never a hang.
+        use core::sync::atomic::Ordering;
+        static NMI_PRINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let mut spins = 0u32;
+        while NMI_PRINT.swap(true, Ordering::Acquire) && spins < 50_000_000 { core::hint::spin_loop(); spins += 1; }
         crate::serial::bc("\n!NMI-HALT apic=");
         crate::serial::bc_hex(apic);
         crate::serial::bc("\n");
+        NMI_PRINT.store(false, Ordering::Release);
         loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
     }
     crate::serial::bc("\n!NMI (no panic in progress; ignored) apic=");

@@ -534,6 +534,10 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // lock-free, allocation-free line is the difference between "the kernel panicked" and a
     // week of bisecting.
     crate::serial::bc("\n!!PANIC\n");
+    // M1-T5: stop the other cores BEFORE anything else. They used to keep running: printing,
+    // scheduling, writing the scanout over the red screen. Lock-free NMI broadcast (see
+    // interrupts::halt_other_cores).
+    crate::interrupts::halt_other_cores();
     // Record WHERE, not just THAT. Detail 0 made every panic look alike in the boot report, so a
     // freeze could be confirmed as "a panic" and then still cost a boot to locate. `location()` is
     // a `&'static str` and an integer — no allocation, safe here. `mark_why` keeps the FIRST cause,
@@ -595,6 +599,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 
 pub fn trigger_rsod(msg: &str) -> ! {
     x86_64::instructions::interrupts::disable();
+    crate::interrupts::halt_other_cores(); // M1-T5: same as the panic handler
+    crate::serial::bc("\n!!RSOD\n");
     crate::panic_screen::fatal("KERNEL PANIC", format_args!("{}", msg));
     crate::serial_println!("[RSOD] {}", msg);
     loop { x86_64::instructions::hlt(); }
