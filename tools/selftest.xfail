@@ -6,10 +6,12 @@
 # MEASURED on 2026-11-29 under TCG (CI's configuration), not predicted. The outcome follows each
 # case. Cases: docs/roadmap/VALIDATION_STRATEGY.md §4.
 #
-# NOT listed: B10 (forged non-canonical RIP via rt_sigreturn) and B13 (canary). Both PASS under TCG.
-# B10 is a false pass: QEMU's SYSRET emulation turns the non-canonical RIP into a user-mode fault
-# (`[SEGFAULT] ... 0xffff800000000000`), while real Intel silicon takes #GP in ring 0. M1-T4 must
-# check B10 under KVM or on hardware; TCG cannot see it.
+# NOT listed:
+#   B08, B09, B10  fixed by M1-T4 (FMASK 0x47700; sigreturn RFLAGS sanitised; a non-canonical RIP
+#                  is refused before SYSRET). B10 was a TCG-only false pass before T4; it is now
+#                  also checked under KVM on CI (build.yaml), where SYSRET semantics are the real
+#                  CPU's.
+#   B13            the canary.
 
 B01   # FAIL  read() wrote 64 bytes into the kernel heap (0x444444440000)       -> M1-T6
 B02   # FAIL  write() leaked 64 kernel-image bytes into a file                   -> M1-T6
@@ -18,8 +20,6 @@ B04   # PANIC syscall 510, unmapped path: KERNEL PAGE FAULT at 0x700000000000   
 B05   # PANIC mmap(non-canonical): VirtAddr::new panic                           -> M1-T6
 B06   # FAIL  mmap mapped a kernel upper-half address for the user               -> M1-T6
 B07   # PANIC arch_prctl(SET_FS, non-canonical): VirtAddr::new panic             -> M1-T6
-B08   # PANIC syscall with TF=1: #NP (err 0xa) in the kernel                      -> M1-T4/T5
-B09   # FAIL  forged IOPL=3 via rt_sigreturn: the port read succeeded            -> M1-T4
 B11   # FAIL  all 5 malformed ELFs: execve gutted the caller (killed)            -> M1-T7
 B12   # FAIL  p_offset+p_filesz past EOF: the caller was killed, not ENOEXEC     -> M1-T7
 C01   # FAIL  no per-core "[CPU n] CR0=.. CR4=.. MTRRdef=.. PAT=.." lines        -> M1-T5

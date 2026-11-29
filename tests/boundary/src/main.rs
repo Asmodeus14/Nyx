@@ -299,7 +299,11 @@ fn judge_return(status: Option<i64>, d: &mut Line) -> bool {
 /// Interpret a child status for a "the child must be killed" case.
 fn judge_killed(status: Option<i64>, d: &mut Line) -> bool {
     match status {
+        // 0: the fault path (terminate_current_user_process) sets no exit code. 139 = 128+SIGSEGV:
+        // the M1-T4 SYSRET guard kills through the ordinary exit path with that status. The child
+        // itself never exits with either.
         Some(0) => { d.s("child killed, kernel alive"); true }
+        Some(139) => { d.s("child killed (SIGSEGV, refused non-canonical return), kernel alive"); true }
         Some(CHILD_FAIL) => { d.s("child survived (see child line)"); false }
         Some(c) => { d.s("child exit ").i(c); false }
         None => { d.s("fork/wait4 failed"); false }
