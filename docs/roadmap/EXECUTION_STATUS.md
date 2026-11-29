@@ -13,14 +13,14 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
 | Current task | **M1-T1**: host tests and the duplicate-syscall check in CI |
-| State | Committed `79479a4` and pushed to `terminal-browsing`. The first GitHub Actions run is green. **Not yet closed**: the red-CI negative check on GitHub is still outstanding |
+| State | Committed (`79479a4`, `88cb59c`, `ec07a96`) and pushed to `terminal-browsing`. CI is green on the tip and **proven red** on an injected failure. **Ready to close**, pending user sign-off |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
 ## Tasks
 
 | Task | Status | Notes |
 |---|---|---|
-| M1-T1 Host tests + dup-syscall CI | 🟡 local ✔, CI unverified | See below |
+| M1-T1 Host tests + dup-syscall CI | 🟢 ready to close | CI green, and red on injection |
 | M1-T2 Headless QEMU smoke test | ⏸ pending approval | Independent of T1 |
 | M1-T3 Ring-3 boundary self-tests | ⛔ blocked | Needs T2 |
 | M1-T4 SYSCALL/SYSRET hardening | ⛔ blocked | Needs T3 |
@@ -42,9 +42,9 @@ These come from [IMPLEMENTATION_BACKLOG](IMPLEMENTATION_BACKLOG.md#m1-t1--run-ho
 | 2 | ≥ 648 passed, 0 failed | ✔ locally | `bash tools/host-tests.sh` gave **723 passed / 0 failed / 1 ignored** on 2026-11-29 **[M]**. The original 10 crates sum to exactly 648 **[M]** |
 | 3 | The dup-arm step exits non-zero on an injected duplicate | ✔ locally | Injected duplicate gives exit 1, and the wrapper propagates it **[M]** (REGRESSION_LOG N1–N9) |
 | 4 | Job wall time ≤ 10 min with cache | ✔ | First CI run, with a **cold** cache: `syscall-table` 28 s, `host-tests` 82 s **[M]**. The CI log shows `723 passed, 0 failed, 1 ignored` and 140 arms / 143 numbers, the same as local |
-| — | Backlog testing strategy: a PR with a broken assertion and one with a duplicate arm both turn CI red | ⚠️ **unverified on CI** | Both are reproduced locally (exit 1) **[M]** |
+| — | Backlog testing strategy: a broken assertion and a duplicate arm both turn CI red | ✔ | Throwaway branch `ci-red-check-tmp`, since deleted. Run [46227178000](https://github.com/Asmodeus14/Nyx/actions/runs/46227178000): **both jobs failure** **[M]**. `syscall 10 … DEAD CODE`, and the tally shows `720 passed, 4 failed`, with the broken assertion counted |
 
-**To close T1:** push a throwaway branch with an injected failure and observe red. Optionally open a PR to observe the `pull_request` trigger.
+**T1 is ready to close.** One item remains unobserved: the `pull_request` trigger. It is the same workflow file and is low risk; it will be seen on the next PR.
 
 ## Test status (2026-11-29, WSL Ubuntu-24.04, nightly-2026-07-01)
 

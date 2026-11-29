@@ -4,6 +4,18 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-29: M1-T1 red-CI check, and the `--no-fail-fast` fix
+
+1. **First red run.** The throwaway branch `ci-red-check-tmp` was built from a worktree, so the main tree was not touched. It carried a duplicate `10 =>` arm and a `tools/syscheck/tests/zz_ci_red_check.rs` with `assert_eq!(1, 2)`. Run [46226875885](https://github.com/Asmodeus14/Nyx/actions/runs/46226875885): both jobs failed.
+   **Defect found:** cargo stopped at the first failing test binary (`kernel_dispatcher`), so `zz_ci_red_check` never ran. The tally read 3 failed instead of 4.
+2. **Fix, `ec07a96`.** `tools/host-tests.sh` now runs `cargo test --locked --no-fail-fast -p <crate>`.
+   - Locally: 723 / 0 / 1, exit 0.
+   - CI run [46227174142](https://github.com/Asmodeus14/Nyx/actions/runs/46227174142): green.
+3. **Second red run.** The throwaway branch was rebased onto `ec07a96`. Run [46227178000](https://github.com/Asmodeus14/Nyx/actions/runs/46227178000): both jobs failed, with `✗ nyx-syscheck 18 passed 4 failed` and `total: 720 passed, 4 failed`. The broken assertion now runs and is counted.
+4. **Cleanup.** The throwaway branch was deleted locally and on origin, and the worktree was removed.
+
+---
+
 ## 2026-11-29: M1-T1 committed and run on GitHub Actions
 
 - Committed as `79479a4` and pushed to `origin/terminal-browsing`.

@@ -6,6 +6,21 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 None.
 
+## Fixed
+
+| Date | Defect | Found by | Fix |
+|---|---|---|---|
+| 2026-11-29 | `tools/host-tests.sh` undercounted failures. `cargo test` stops at a crate's first failing test binary, so later binaries never ran | CI red-check run 46226875885: 3 failures reported, 4 injected | `--no-fail-fast` (`ec07a96`). Re-verified on run 46227178000: 4 failed |
+
+## M1-T1 on GitHub Actions (2026-11-29)
+
+| Run | Branch / commit | Expected | Got |
+|---|---|---|---|
+| 46226385343 | `terminal-browsing` `79479a4` | green | **success**: 723/0/1, 140 arms / 143 numbers |
+| 46226875885 | `ci-red-check-tmp` (dup arm + broken assert) | red | **failure** on both jobs, but undercounted (see Fixed) |
+| 46227174142 | `terminal-browsing` `ec07a96` | green | **success** |
+| 46227178000 | `ci-red-check-tmp` rebased | red, 4 failures counted | **failure** on both jobs, `720 passed, 4 failed` |
+
 ## M1-T1 negative tests (2026-11-29)
 
 All injections ran on **copies** of `nyx-kernel/src/interrupts.rs` in a scratch directory, inserted as the dispatcher's first arm unless stated otherwise. The real file's sha256 was unchanged afterwards.
