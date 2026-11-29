@@ -1454,8 +1454,18 @@ pub fn init_syscalls() {
 
         Efer::update(|flags| *flags |= EferFlags::SYSTEM_CALL_EXTENSIONS);
 
+        // STAR[63:48] is the SYSRET selector base: SYSRET loads CS = base + 16 and SS = base + 8.
+        // It MUST carry RPL 3 (0x20 | 3 = 0x23), as Linux's __USER32_CS does.
+        //
+        // Intel (and QEMU's TCG) force RPL 3 onto both selectors. AMD does NOT for SS: with a base
+        // of 0x20, user mode ran with SS = 0x28 (RPL 0). The next interrupt from ring 3 then pushed
+        // SS = 0x28, and the `iretq` back to ring 3 took #GP(0x28). That was task #38: an
+        // intermittent panic about 6 s into boot on every AMD KVM host, never seen on the Intel
+        // laptop or under TCG. Measured: the faulting frame was cs=0x33 ss=0x28.
+        //
+        // With 0x23: CS = 0x33, SS = 0x2B on every vendor. The selectors are unchanged on Intel.
         let mut star_msr = Msr::new(0xC0000081);
-        star_msr.write((0x20_u64 << 48) | (0x08_u64 << 32)); 
+        star_msr.write((0x23_u64 << 48) | (0x08_u64 << 32));
 
         let mut lstar_msr = Msr::new(0xC0000082);
         lstar_msr.write(syscall_handler_asm as *const () as u64);
