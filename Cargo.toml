@@ -60,6 +60,10 @@ members = [
     # its tests run on the host: otherwise it would sit inside a binary's dependency graph, and
     # untestable string scanning is how a tag stripper quietly starts printing a page's JavaScript.
     "libs/htmltext",
+    # M1-T7: the validating ELF64 parser behind execve. no_std and zero-dependency, so the kernel
+    # runs exactly the code `cargo test -p nyx-elfload` tests (35 rejection/acceptance cases, plus a
+    # real-binary corpus via NYX_ELF_CORPUS).
+    "libs/elfload",
     
     # Applications
     "apps/init",

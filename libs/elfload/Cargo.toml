@@ -1,0 +1,10 @@
+[package]
+name = "nyx-elfload"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# M1-T7: the validating ELF64 parser behind execve. no_std, no dependencies and no allocation, so
+# the kernel and `cargo test -p nyx-elfload` run exactly the same code (see src/lib.rs).
+
+[dependencies]

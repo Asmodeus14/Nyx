@@ -20,7 +20,7 @@ cd "$(dirname "$0")/.."
 # then checked too.
 TESTED=(
   nyx-api nyx-gui nyx-crypto nyx-entity nyx-image nyx-json nyx-meridian nyx-net nyx-htmltext
-  nyx-quantum nyx-quantum-rt nyx-toolchains qclang_compiler nyx-icons-gen nyx-syscheck
+  nyx-quantum nyx-quantum-rt nyx-toolchains qclang_compiler nyx-icons-gen nyx-syscheck nyx-elfload
 )
 
 # Members that are NOT host-tested, each with the reason. Keep the reason current.
