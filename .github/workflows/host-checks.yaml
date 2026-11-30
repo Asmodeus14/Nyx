@@ -50,6 +50,10 @@ jobs:
       - name: Check for duplicate / unreachable syscall dispatch arms
         run: bash tools/check_dup_syscall_arms.sh --list
 
+      # M1-T6: the count of raw user-pointer patterns in the syscall code may only go down.
+      - name: uaccess ratchet (no new raw user-pointer uses)
+        run: bash tools/uaccess-ratchet.sh
+
   host-tests:
     name: Host tests
     runs-on: ubuntu-latest

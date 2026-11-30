@@ -4,7 +4,14 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
-None.
+### OPEN (security): munmap without a cross-core TLB shootdown lets a sibling thread write into a freed frame (found by M1-T6 case B14)
+
+| Since | Issue | Evidence | Status |
+|---|---|---|---|
+| Latent, structural (no TLB shootdown exists; ARCH audit) | `munmap` on one core invalidates that core's TLB only (`invlpg`). Another core running a sibling thread keeps the stale translation. Writes through it, by the kernel's copy or by plain user code, land in a frame the allocator has already freed. The allocator keeps its free-list "next" pointer in the freed frame itself, so the next allocation follows garbage and panics: `PhysAddr::new: physical addresses must not have any bits in the range 52 to 64 set` | B14 under TCG: **`-smp 4` PANIC 2/2; `-smp 1` PASS 2/2** (500 reads each, about 240 EFAULT per run). Single-core proves the uaccess fault fixup; the multi-core failure is the stale TLB | **OPEN, scheduled for M2** (TLB shootdown and ack, frame refcounts). B14 is a strict xfail; it turns red the day the shootdown lands. M1-T6's AC1 ("B14 PASS on -smp 4") cannot be met in M1 |
+
+A stale-TLB write never faults, so no fault fixup can catch it; only a shootdown can. Until M2, any multithreaded program that races `munmap` against its own memory accesses can corrupt kernel memory.
+
 
 ### Fixed: AMD-only #GP(0x28) on `iretq`, from the STAR SYSRET base lacking RPL 3 (#38, found by M1-T2)
 

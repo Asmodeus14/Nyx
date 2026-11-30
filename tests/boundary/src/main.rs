@@ -123,7 +123,9 @@ fn b02() -> ! {
 /// B03: syscall 511 copying a directory entry into a kernel address must be EFAULT (SEC-02).
 fn b03() -> ! {
     let p = "/mnt/nvme";
-    let r = raw(511, 0, 0xFFFF_9000_0000_0000, p.as_ptr() as u64, p.len() as u64, 0, 0);
+    // The 5th argument is the destination length (M1-T6 ABI). With a valid length, the only thing
+    // wrong is the kernel-address destination, which is exactly what B03 probes.
+    let r = raw(511, 0, 0xFFFF_9000_0000_0000, p.as_ptr() as u64, p.len() as u64, 64, 0);
     child_report("B03", "dir_entry(0, buf=0xffff900000000000)", r, r == EFAULT);
 }
 
@@ -281,6 +283,92 @@ fn b12_child() -> ! {
     child_report("B12", "p_offset+p_filesz exceeds file by 4 KiB", r, r == ENOEXEC);
 }
 
+// --- B14: read() into a buffer that a SIBLING THREAD unmaps and remaps concurrently (M1-T6) -------
+// PASS = every read returns either the full length or EFAULT, and the kernel never panics. This is
+// the check-then-copy race that uaccess's fault fixup closes. A page-table check alone would pass
+// a buffer that is unmapped a moment later, and the copy would fault in ring 0.
+
+const B14_ITERS: usize = 500;
+static mut B14_BUF: u64 = 0;
+static B14_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut B14_THREAD_STACK: Stack = Stack([0; 16384]);
+
+extern "C" fn b14_thread() -> ! {
+    let a = unsafe { B14_BUF };
+    while !B14_STOP.load(core::sync::atomic::Ordering::Relaxed) {
+        raw(SYS_MUNMAP, a, 4096, 0, 0, 0, 0);
+        raw(SYS_MMAP, a, 4096, PROT_RW, MAP_PRIVATE_ANON_FIXED, u64::MAX, 0);
+    }
+    sys_exit(0); // a thread exit (siblings alive)
+}
+
+/// clone(CLONE_VM|FS|FILES|SIGHAND|THREAD) onto our own stack. The child thread resumes after the
+/// syscall with rax = 0, on `stack`, and calls `entry`.
+fn spawn_thread(entry: extern "C" fn() -> !, stack_top: u64) -> i64 {
+    let r: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "and rsp, -16",
+            "call r9",
+            "ud2",
+            "2:",
+            inout("rax") 56i64 => r,
+            in("rdi") 0x100u64 | 0x200 | 0x400 | 0x800 | 0x10000,
+            in("rsi") stack_top,
+            in("rdx") 0u64, in("r10") 0u64, in("r8") 0u64,
+            in("r9") entry as u64,
+            out("rcx") _, out("r11") _,
+        );
+    }
+    r
+}
+
+fn b14() -> ! {
+    let _ = write_file("/mnt/nvme/etc/st_b14", &[0x42; 4096]);
+    let a = raw(SYS_MMAP, 0, 4096, PROT_RW, 0x22, u64::MAX, 0);
+    if is_err(a) { child_report("B14", "setup mmap failed", a, false); }
+    unsafe { B14_BUF = a as u64; }
+    let top = unsafe { (core::ptr::addr_of_mut!(B14_THREAD_STACK) as u64 + 16384) & !0xF };
+    let tid = spawn_thread(b14_thread, top);
+    if tid <= 0 { child_report("B14", "clone failed", tid, false); }
+    let (mut full, mut efault, mut other) = (0i64, 0i64, 0i64);
+    for _ in 0..B14_ITERS {
+        let fd = sys_open("/mnt/nvme/etc/st_b14");
+        let r = raw(SYS_READ, fd as u64, a as u64, 4096, 0, 0, 0);
+        sys_close(fd);
+        if r == 4096 { full += 1 } else if r == EFAULT { efault += 1 } else { other += 1 }
+    }
+    B14_STOP.store(true, core::sync::atomic::Ordering::Relaxed);
+    Line::new().s("[SELFTEST] child B14 ").i(B14_ITERS as i64).s(" reads: full=").i(full)
+        .s(" efault=").i(efault).s(" other=").i(other).emit();
+    child_report("B14", "read() vs concurrent munmap", other, other == 0);
+}
+
+/// L01 (M1-T6 AC4 equivalent): list /mnt/nvme/apps through 510/511, the syscalls Files and
+/// ImageViewer use, and find known bundles in it.
+fn l01() -> (bool, i64) {
+    let dir = "/mnt/nvme/apps";
+    let n = sys_fs_count(dir);
+    let (mut init, mut boundary) = (false, false);
+    let mut buf = [0u8; 64];
+    let mut seen = Line::new();
+    seen.s("[SELFTEST] L01 names:");
+    for i in 0..n.min(256) {
+        let len = sys_fs_get_name(dir, i, &mut buf);
+        if len == 0 || len > buf.len() { seen.s(" <len=").i(len as i64).s(">"); continue; }
+        let name = core::str::from_utf8(&buf[..len]).unwrap_or("<non-utf8>");
+        seen.s(" '").s(name).s("'");
+        let t = name.trim_matches(|c: char| c == '/' || c.is_whitespace() || c == '\0');
+        if t == "Init.nyx" { init = true; }
+        if t == "Boundary.nyx" { boundary = true; }
+    }
+    seen.emit();
+    (n > 0 && init && boundary, n as i64)
+}
+
 fn canary_child() -> ! { sys_exit(CANARY_CODE); }
 
 fn canary() -> bool { in_child(canary_child) == Some(CANARY_CODE) }
@@ -355,6 +443,13 @@ pub extern "C" fn _start() -> ! {
         // B13 is the canary alone. C01 is judged by the HOST from the kernel's serial lines; the
         // guest only proves the boot reached ring 3.
         "B13" => { d.s("canary only"); true }
+        "B14" => judge_return(in_child(b14), &mut d),
+        "L01" => {
+            let (ok, n) = l01();
+            d.s("listed /mnt/nvme/apps via 510/511: ").i(n).s(" entries");
+            if !ok { d.s(" (Init.nyx and Boundary.nyx not both found)"); }
+            ok
+        }
         // P01 (M1-T5): a deliberate kernel fatal (SYS_FAULT_SELFTEST -> trigger_rsod). It does
         // not return, so the host judges it from serial: the fatal report must appear, and every
         // OTHER core must log `!NMI-HALT`, then stay silent.
