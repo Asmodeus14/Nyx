@@ -12,7 +12,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | None in progress. **M1-T1 to M1-T6 and #38 closed.** Next eligible: M1-T7 |
+| Current task | **M1-T7**: implemented and verified locally (AC1–4); PR #17, CI pending |
 | State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) the flaky-xfail follow-up (PR #11) and the STAR fix (PR #12). `master` `595bdd9` is green on both the TCG and KVM boot gates |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
@@ -29,7 +29,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | M1-T4 SYSCALL/SYSRET hardening | ✅ closed: PR #14 merged (`ee8092c`). A laptop sanity boot is still recommended | B08, B09 and B10 pass; the toggle is verified. One laptop sanity boot is recommended |
 | M1-T5 Per-core CPU state / CR0 / IST / SMEP | ✅ closed: PR #15 merged (`6c7576a`) | C01 and P01 pass. Verified on hardware (`docs/hardware/TEST_LOG.md`). Not yet run on the Comet Lake dev laptop |
 | M1-T6 User-access layer | ✅ closed: PR #16. The user accepted the B14 deferral to M2 (2026-11-30) | B14 blocked by M2 (no TLB shootdown; OPEN security issue) |
-| M1-T7 Validating ELF / execve | ⛔ blocked | Needs T6 |
+| M1-T7 Validating ELF / execve | 🟡 local ✔, CI pending | B11/B12 PASS; 30/30 binaries parse; 36 host tests |
 | M2–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |
 | Quick items Q-1..Q-5 | ⏸ pending | Isolated changes, not started |
 

@@ -4,6 +4,30 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-30: M1-T7 validating ELF parser; parse before teardown (PR #17)
+
+**Commits.**
+
+| Commit | What |
+|---|---|
+| `a3b2bfa` | `libs/elfload`: no_std, zero-dependency, no allocation. 36 tests and an accept corpus |
+| `a80670c` | Kernel integration: `execve` parses before teardown and returns `ENOEXEC` to an intact caller; `load_parsed` copies only validated ranges. B11/B12 removed from the xfail list; an ELF-corpus CI step |
+
+**A regression caught before commit [M].** The first version's `ElfImage` held `[Segment; 64]` (2.6 KB) and was passed by value. It overflowed the 16 KiB process kernel stack inside `execve`: every QEMU boot double-faulted in `nyx_elfload::parse` (`mov %r9,0x60(%rsp)`). Host tests and PID 1 run on large stacks, so they missed it. Fix: `ElfImage` is about 100 bytes, borrows the validated bytes, and decodes segments on demand. A size test keeps it at 128 bytes or less.
+
+**Acceptance criteria.**
+
+| Criterion | Result |
+|---|---|
+| AC1: every shipped binary parses | ✔ 30 of 30 executables in `build_initrd` and `tests/helloc`. One relocatable `.o` is skipped by name. Also a CI step on every image |
+| AC2: a failing-input test per rejection rule | ✔ 36 host tests |
+| AC3: B11 and B12 pass | ✔ B11: the 5 malformed files get `[EXEC] refused (caller intact)` with the exact reason, plus `ENOEXEC`. B12: `PT_LOAD file range past end of file` |
+| AC4: smoke boot | ✔ 9/9. Full suite: 17 cases, 0 mismatches. musl 10/10 and 13/13 |
+
+Host suite: 759 passed, 0 failed.
+
+---
+
 ## 2026-11-30: M1-T6 uaccess layer (PR #16)
 
 **Commits.**
