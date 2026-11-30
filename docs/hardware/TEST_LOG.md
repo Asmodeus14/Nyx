@@ -4,9 +4,8 @@ One row per checklist item per hardware session (`docs/roadmap/VALIDATION_STRATE
 
 ## 2026-11-30: M1-T5 (per-core CPU state), session 1
 
-**Machine:** a Dell laptop with a 10th-gen Intel Core i5, Intel Gen9 iGPU (the log reports `Intel GPU Detected (Gen9)`) plus a GTX 1650, and 8 logical cores (APIC 0–7).
-- The user says this is **not** the usual development laptop. The exact model and CPU SKU were not recorded.
-- The dev laptop (Comet Lake, UHD `0x9BC4`) has not yet run a T5 image.
+**Machine:** the Comet Lake development laptop: a Dell with a 10th-gen Intel Core i5, Intel UHD (Gen9.5, `0x9BC4`; the log reports `Intel GPU Detected (Gen9)`) plus a GTX 1650, and 8 logical cores (APIC 0–7).
+- Correction (2026-11-30): this entry first said the user had called it a *different* laptop. That was a misunderstanding; the user confirmed the "Dell" and the "Comet Lake dev laptop" are the same machine.
 
 **The image.**
 - Branch: `m1/boundary-safety-net` at `3a604b4` (T5 parts A–C), built with `CI=1 ./Build.sh` plus a kernel rebuild.
@@ -34,7 +33,7 @@ One row per checklist item per hardware session (`docs/roadmap/VALIDATION_STRATE
 
 ## 2026-11-30: M1 exit sign-off (milestone-exit checklist), session 2
 
-**Machine:** **not stated in the report.** It is either the Dell from session 1 or the Comet Lake dev laptop; update this line when confirmed.
+**Machine:** the Comet Lake development laptop (the same Dell as session 1; confirmed by the user).
 
 **The image.**
 - `master` `2b89668` (all of M1: T1–T7), built with `CI=1 ./Build.sh`.

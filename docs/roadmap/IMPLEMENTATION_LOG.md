@@ -76,7 +76,7 @@ Host suite: 759 passed, 0 failed.
 
 | Criterion | QEMU | Hardware |
 |---|---|---|
-| AC1: every core CD=0, NW=0, WP=1, SMEP=1 | ✔ under TCG (4 cores, C01) and on CI KVM (AMD EPYC 9V45) | ✔ on all 8 cores of a Dell with a 10th-gen i5 (`docs/hardware/TEST_LOG.md`) |
+| AC1: every core CD=0, NW=0, WP=1, SMEP=1 | ✔ under TCG (4 cores, C01) and on CI KVM (AMD EPYC 9V45) | ✔ on all 8 cores of the Comet Lake dev laptop (`docs/hardware/TEST_LOG.md`) |
 | AC2: AP MTRRdef/PAT equal the BSP's | ✔ (`0xc06` / `0x7040600070406`) | ✔ on all 8 cores |
 | AC3: a fatal halts the other cores | ✔ P01 3/3 runs locally, and on CI | not run on hardware |
 | AC4: the smoke boot and all previously passing cases | ✔ Smoke under TCG and KVM. Full suite on CI: 15 cases, 0 mismatches. KVM subset: 4 cases, 0 mismatches | ✔ boot, Wi-Fi and HTTPS on hardware |
@@ -86,7 +86,7 @@ Host suite: 759 passed, 0 failed.
 - **Harness bugs fixed during P01:**
   - the three cores' NMI prints interleaved, now fixed with a lock-free turn flag;
   - the parser started looking at `!!RSOD`, but the halts are printed before it.
-- **Not yet run:** a T5 boot on the Comet Lake dev laptop. The hardware session above used a different Dell (10th-gen i5 + GTX 1650).
+- **Hardware:** the session above ran on the Comet Lake dev laptop. It is a Dell (10th-gen i5 + GTX 1650); the user later confirmed the "Dell" and the dev laptop are the same machine.
 
 ---
 

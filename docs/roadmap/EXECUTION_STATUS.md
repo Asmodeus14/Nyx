@@ -27,7 +27,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | KVM `#GP(0x28)` on `iretq` (#38) | ✅ fixed in `0811c85`, merged in PR #12 | STAR SYSRET base lacked RPL 3, so AMD ran user mode with SS `0x28`. 5/5 clean KVM boots; KVM is now a CI gate |
 | M1-T3 Ring-3 boundary self-tests | ✅ closed: PR #13 merged (`b094929`) | xfail measured: B01–B09, B11, B12, C01. B10 is a TCG false pass |
 | M1-T4 SYSCALL/SYSRET hardening | ✅ closed: PR #14 merged (`ee8092c`). A laptop sanity boot is still recommended | B08, B09 and B10 pass; the toggle is verified. One laptop sanity boot is recommended |
-| M1-T5 Per-core CPU state / CR0 / IST / SMEP | ✅ closed: PR #15 merged (`6c7576a`) | C01 and P01 pass. Verified on hardware (`docs/hardware/TEST_LOG.md`). Not yet run on the Comet Lake dev laptop |
+| M1-T5 Per-core CPU state / CR0 / IST / SMEP | ✅ closed: PR #15 merged (`6c7576a`) | C01 and P01 pass. Verified on the Comet Lake dev laptop, all 8 cores (`docs/hardware/TEST_LOG.md`) |
 | M1-T6 User-access layer | ✅ closed: PR #16. The user accepted the B14 deferral to M2 (2026-11-30) | B14 blocked by M2 (no TLB shootdown; OPEN security issue) |
 | M1-T7 Validating ELF / execve | ✅ closed: PR #17 merged (`2b89668`) | B11/B12 PASS; 30/30 binaries parse; 36 host tests |
 | M2–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |
