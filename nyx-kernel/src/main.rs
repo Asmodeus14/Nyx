@@ -21,6 +21,7 @@ pub mod ioapic;
 pub mod smp;
 pub mod mtrr;
 pub mod uaccess;
+pub mod tlb;
 pub mod percpu;
 pub mod time;
 pub mod rtc;

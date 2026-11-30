@@ -916,6 +916,9 @@ extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
         NMI_PRINT.store(false, Ordering::Release);
         loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
     }
+    // M2-T2: a cross-core TLB shootdown also arrives as an NMI, so that it lands even on a core
+    // running with interrupts off. Service it silently: it is the common case.
+    if crate::tlb::service() { return; }
     crate::serial::bc("\n!NMI (no panic in progress; ignored) apic=");
     crate::serial::bc_hex(apic);
     crate::serial::bc("\n");
@@ -1093,6 +1096,11 @@ extern "x86-interrupt" fn pf_handler(mut stack_frame: InterruptStackFrame, error
                                 
                                 // 4. Flush the specific TLB page and instantly resume the app!
                                 core::arch::asm!("invlpg [{}]", in(reg) cr2);
+                                // M2-T2: and on every other core running this address space. A
+                                // sibling thread's stale entry still maps the OLD shared frame,
+                                // read-only, so it would keep reading data this core no longer
+                                // writes.
+                                crate::tlb::shootdown(cr3, cr2 & !0xFFF, 1);
                                 
                                 if was_user { core::arch::asm!("swapgs", options(nostack)); }
                                 return; // 🚨 BYPASS THE CRASH AND RESUME!
@@ -1625,6 +1633,8 @@ pub fn init_syscalls() {
         let readback = fmask_msr.read();
         let apic = core::arch::x86_64::__cpuid(1).ebx >> 24;
         crate::serial_println!("[SYSCALL] apic {} FMASK={:#x} (harden={})", apic, readback, HARDEN_SYSCALL_EXIT);
+        // M2-T2: this core can now take TLB-shootdown NMIs (its IDT and NMI IST stack are loaded).
+        crate::tlb::mark_online();
     }
 }
 
@@ -2881,8 +2891,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // force the CPU to forget the old Writable cached pages immediately.
                 unsafe {
                     let cr3 = x86_64::registers::control::Cr3::read();
-                    x86_64::registers::control::Cr3::write(cr3.0, cr3.1); 
+                    x86_64::registers::control::Cr3::write(cr3.0, cr3.1);
                 }
+                // M2-T2: ...and on EVERY core. The reload above only fixes this one. A parent
+                // thread on another core kept its WRITABLE stale entries and wrote straight into
+                // frames the child now shares, which broke the child's isolation.
+                crate::tlb::shootdown(parent.cr3.as_u64(), 0, crate::tlb::FULL);
 
                 // 2. Clone file descriptors (Sockets, files, pipes)
                 for i in 0..FD_MAX {
