@@ -11,8 +11,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 
 | | |
 |---|---|
-| Milestone | **M1: Boundary Safety Net** |
-| Current task | **M1 exit**: all tasks T1–T7 closed. Waiting on the M1 hardware sign-off boot (image from `master` `2b89668`) |
+| Milestone | **M1: Boundary Safety Net. COMPLETE (2026-11-30).** Next: M2 |
+| Current task | None. **M1 is complete:** T1–T7 closed and hardware sign-off passed (user-reported, `docs/hardware/TEST_LOG.md` session 2). Next: M2 (SMP and memory correctness), awaiting approval |
 | State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) the flaky-xfail follow-up (PR #11) and the STAR fix (PR #12). `master` `595bdd9` is green on both the TCG and KVM boot gates |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 

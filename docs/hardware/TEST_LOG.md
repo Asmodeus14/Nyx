@@ -31,3 +31,25 @@ One row per checklist item per hardware session (`docs/roadmap/VALIDATION_STRATE
 - **cpu2–7:** longest tick gap about 7.4 ms, outside any syscall.
 
 **Also seen in the log:** `[MATH] self-test PASS` and `RCS render engine self-test: PASS`.
+
+## 2026-11-30: M1 exit sign-off (milestone-exit checklist), session 2
+
+**Machine:** **not stated in the report.** It is either the Dell from session 1 or the Comet Lake dev laptop; update this line when confirmed.
+
+**The image.**
+- `master` `2b89668` (all of M1: T1–T7), built with `CI=1 ./Build.sh`.
+- File: `nyx-kernel.efi.img`, 25,231,360 bytes, built 2026-11-30 09:49 UTC, sha256 `6965a42d7c6b2401…`.
+- QEMU pre-check: smoke 9/9, and all 4 cores' CR0/CR4/MTRR lines correct.
+
+**Result: user-reported "all working, all 8 works", i.e. every checklist item below passed.** It was reported in words: no photos and no transcribed `[CPU n]` lines this session. Session 1 has the transcribed per-core values for the same T5 code on the Dell.
+
+| Checklist item | Result |
+|---|---|
+| 1. Image flashed, build stamp matches | ✔ (user-reported) |
+| 2. Boots to the desktop | ✔ (user-reported) |
+| 3. CR0/CR4/MTRR lines correct on every core | ✔ (user-reported; not transcribed) |
+| 4. Wi-Fi joins | ✔ (user-reported) |
+| 5. `get https://example.com` | ✔ (user-reported) |
+| 6. Touchpad moves the pointer | ✔ (user-reported) |
+| 7. Files and apps open (new ELF loader, 510/511 listing) | ✔ (user-reported) |
+| 8. `fault panic` halts all cores (red screen holds) | ✔ (user-reported) |
