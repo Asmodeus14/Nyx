@@ -118,7 +118,7 @@ jobs:
       timeout-minutes: 10
       env:
         NYX_SMOKE_ACCEL: kvm
-        NYX_SELFTEST_CASES: "B08 B09 B10 B13 B14"
+        NYX_SELFTEST_CASES: "B08 B09 B10 B13"   # B14 is NOT here: on real cores the munmap/TLB race is timing-dependent (it passed once on EPYC 7763, run 46371810922), so a strict xfail would flap. TCG -smp 4 hit it 4/4.
         NYX_SELFTEST_OUT: target/qemu-selftest-kvm
       run: bash tools/qemu-selftest.sh
 
