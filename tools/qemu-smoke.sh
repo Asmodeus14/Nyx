@@ -15,6 +15,7 @@
 #   NYX_OVMF            combined OVMF image   (default: first of /usr/share/ovmf/OVMF.fd, /usr/share/qemu/OVMF.fd)
 #   NYX_SMOKE_TIMEOUT   seconds before giving up (default: the `timeout:` line in the markers file)
 #   NYX_SMOKE_ACCEL     auto | kvm | tcg      (default auto: KVM when /dev/kvm is writable)
+#   NYX_SMOKE_SMP       vCPU count (default 4; the markers expect "Detected 4 active CPU cores")
 #   NYX_SMOKE_MARKERS   markers file (default tools/qemu-smoke.markers)
 #   NYX_SMOKE_EXPECT_FAIL  <fixed string>: strict expected failure. Exit 0 only if the boot fails
 #                       AND the serial log contains it; a pass (XPASS) or a different failure exits 1
@@ -111,7 +112,7 @@ echo "[smoke] image   : $IMAGE"
 echo "[smoke] firmware: $OVMF ($ACCEL_NAME), timeout ${TIMEOUT}s, ${#MARKERS[@]} markers"
 : > "$SERIAL"
 qemu-system-x86_64 "${ACCEL[@]}" \
-  -machine q35 -cpu max -smp 4 -m 2G \
+  -machine q35 -cpu max -smp "${NYX_SMOKE_SMP:-4}" -m 2G \
   -bios "$OVMF" \
   -drive "format=raw,file=$IMAGE" \
   -drive "format=raw,file=$DISK,if=none,id=nvm" -device nvme,serial=nyx0001,drive=nvm \

@@ -1389,8 +1389,11 @@ pub fn sys_fs_count(path: &str) -> usize {
     syscall(510, path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0) as usize
 }
 
+/// Name of entry `idx` in directory `path`, written into `buf`. Returns the bytes written: at most
+/// `buf.len()`, so a long name is truncated, never overrun. 0 means no such entry. A negative errno
+/// cast to usize means EFAULT/EINVAL. The kernel takes `buf.len()` as its 5th argument (M1-T6).
 pub fn sys_fs_get_name(path: &str, idx: usize, buf: &mut [u8]) -> usize {
-    syscall(511, idx as u64, buf.as_mut_ptr() as u64, path.as_ptr() as u64, path.len() as u64, 0, 0) as usize
+    syscall(511, idx as u64, buf.as_mut_ptr() as u64, path.as_ptr() as u64, path.len() as u64, buf.len() as u64, 0) as usize
 }
 
 /// F: size of a file in bytes, or -1 if it doesn't exist / is a directory. Backed by the kernel's

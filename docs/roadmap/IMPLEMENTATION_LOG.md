@@ -4,6 +4,35 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-30: M1-T6 uaccess layer (PR #16)
+
+**Commits.**
+
+| Commit | What |
+|---|---|
+| `d84d0ef` | `uaccess.rs`: the page-table check plus the `rep movsb` fault fixup. pf_handler: `!KPF` only on a real panic. read/write/readv/writev/recvfrom/sendto bounce through a kernel buffer (1 MiB cap) |
+| `fa736b2` | 510/511 (511 gets a new `buf_len` arg; `libs/api` updated), mmap address validation, arch_prctl SET_FS/GET_FS, rt_sigreturn via `read_user`, `clear_child_tid` via `write_user` |
+| `72a8c8f` | Cases B14 and L01; B03 updated to the new ABI; `tools/uaccess-ratchet.sh` + baseline in host-checks; `NYX_SMOKE_SMP` |
+| `8c87ff2` | B14 removed from the KVM step (on real cores the race is timing-dependent) |
+
+**Results [M].**
+
+| Criterion | Result |
+|---|---|
+| AC1: B01–B07 | ✔ all PASS |
+| AC1: B14 on `-smp 4` | ✗ **cannot be met in M1**. TCG: PANIC 4/4. The cause is the missing cross-core TLB shootdown (M2), not uaccess. `-smp 1`: PASS 2/2 with about 240 real EFAULTs per run, which proves the fixup |
+| AC2: no `!!PANIC` in the full suite | Only B14's, which is that same TLB issue |
+| AC3: ratchet strictly lower | ✔ 109 → 102, enforced in CI |
+| AC4: listing `/mnt/nvme/apps` | ✔ L01 lists 17 entries via 510/511 (the syscalls Files and ImageViewer use). CI's QEMU has no display, so Explorer itself was not launched |
+
+**Suites.**
+- Full suite: 17 cases, 0 mismatches, locally and on CI (Intel Xeon 6975P-C).
+- Smoke boot passes. musl `smoke` 10/10 and `eventloop` 13/13.
+
+**Deviation accepted by the user (2026-11-30).** B14 is a strict xfail assigned to M2 (TLB shootdown), and REGRESSION_LOG has an OPEN security entry for it.
+
+---
+
 ## 2026-11-30: M1-T5 per-core CPU state (PR #15, three commits)
 
 **Commits.**

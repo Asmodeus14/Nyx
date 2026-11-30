@@ -12,14 +12,15 @@
 #                  also checked under KVM on CI (build.yaml), where SYSRET semantics are the real
 #                  CPU's.
 #   B13            the canary.
+#   B01-B07        fixed by M1-T6 (uaccess: page-table check + fault fixup; read/write bounce;
+#                  510/511, mmap and arch_prctl validated).
+#   B14, L01       added by M1-T6: the race against a concurrent munmap, and the 510/511 listing.
 #   C01            fixed by M1-T5 (CR0 baseline + SMEP on every core, per-core read-back line).
 
-B01   # FAIL  read() wrote 64 bytes into the kernel heap (0x444444440000)       -> M1-T6
-B02   # FAIL  write() leaked 64 kernel-image bytes into a file                   -> M1-T6
-B03   # FAIL  syscall 511 copied a directory entry into a kernel address         -> M1-T6
-B04   # PANIC syscall 510, unmapped path: KERNEL PAGE FAULT at 0x700000000000    -> M1-T6
-B05   # PANIC mmap(non-canonical): VirtAddr::new panic                           -> M1-T6
-B06   # FAIL  mmap mapped a kernel upper-half address for the user               -> M1-T6
-B07   # PANIC arch_prctl(SET_FS, non-canonical): VirtAddr::new panic             -> M1-T6
 B11   # FAIL  all 5 malformed ELFs: execve gutted the caller (killed)            -> M1-T7
 B12   # FAIL  p_offset+p_filesz past EOF: the caller was killed, not ENOEXEC     -> M1-T7
+B14   # PANIC -smp 4: a sibling thread's munmap frees a frame while another core still holds a stale
+      #       TLB entry; the read copies through it into the FREED frame and corrupts the frame
+      #       free-list (PhysAddr::new panic). -smp 1: PASS 2/2 with ~240 EFAULTs per run, which
+      #       proves the uaccess fault fixup. A stale-TLB write never faults, so it needs the
+      #       missing cross-core TLB SHOOTDOWN                                     -> M2

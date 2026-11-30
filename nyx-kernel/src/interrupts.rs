@@ -1032,28 +1032,18 @@ fn terminate_current_user_process() -> ! {
     }
 }
 
-extern "x86-interrupt" fn pf_handler(stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
+extern "x86-interrupt" fn pf_handler(mut stack_frame: InterruptStackFrame, error_code: PageFaultErrorCode) {
     let was_user = (stack_frame.code_segment & 3) == 3;
     if was_user { unsafe { core::arch::asm!("swapgs", options(nostack)); } }
 
-    // Breadcrumb KERNEL-mode faults only. A user CoW fault happens constantly right after every
-    // fork, so marking those would flood the wire and change the timing of the very thing being
-    // measured. A kernel-mode fault is the case that kills the machine, and it is supposed to be
-    // impossible — so if this ever appears, it is the answer.
-    if !was_user {
-        // Recorded FIRST: a kernel-mode fault is the one that kills the machine, and CR2 is the
-        // single most useful number in this whole investigation — if it comes back 0x40xxxx the
-        // load-address theory is confirmed without another boot.
-        crate::postmortem::mark_why(
-            crate::postmortem::WHY_KERNEL_PF,
-            x86_64::registers::control::Cr2::read().as_u64(),
-        );
-        crate::serial::bc("\n!KPF cr2=");
-        crate::serial::bc_hex(x86_64::registers::control::Cr2::read().as_u64());
-        crate::serial::bc(" ip=");
-        crate::serial::bc_hex(stack_frame.instruction_pointer.as_u64());
-        crate::serial::bc("\n");
-    }
+    // M1-T6: the kernel-fault breadcrumb (`!KPF`) and its postmortem record moved down to just
+    // before the panic (the `else` branch at the end). A kernel-mode fault is NOT always fatal now:
+    //   - a kernel write to a user copy-on-write page (copy_to_user into a forked child's buffer;
+    //     CR0.WP=1 on every core since M1-T5) is resolved by the CoW path below;
+    //   - a fault inside uaccess's copy routine is a bad user pointer and becomes EFAULT.
+    // Printing `!KPF` for those would be a false alarm, and the self-test harness treats it as a
+    // kernel failure. A genuinely fatal kernel fault still records CR2 and prints `!KPF` FIRST,
+    // ahead of the panic.
 
     let cr2 = x86_64::registers::control::Cr2::read().as_u64();
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
@@ -1119,8 +1109,23 @@ extern "x86-interrupt" fn pf_handler(stack_frame: InterruptStackFrame, error_cod
             "bad access to {:#x} at ip {:#x}", cr2, stack_frame.instruction_pointer.as_u64()));
         terminate_current_user_process();
     } else {
+        // M1-T6: a fault inside uaccess's `rep movsb` is a bad (or concurrently unmapped) USER
+        // pointer, not a kernel bug. Resume at the fixup, which returns "bytes not copied", and the
+        // syscall turns that into EFAULT.
+        if let Some(fix) = crate::uaccess::fixup_for(stack_frame.instruction_pointer.as_u64()) {
+            unsafe {
+                stack_frame.as_mut().update(|f| f.instruction_pointer = x86_64::VirtAddr::new(fix));
+            }
+            return;
+        }
+        crate::postmortem::mark_why(crate::postmortem::WHY_KERNEL_PF, cr2);
+        crate::serial::bc("\n!KPF cr2=");
+        crate::serial::bc_hex(cr2);
+        crate::serial::bc(" ip=");
+        crate::serial::bc_hex(stack_frame.instruction_pointer.as_u64());
+        crate::serial::bc("\n");
         if !was_user && (stack_frame.code_segment & 3) == 3 { unsafe { core::arch::asm!("swapgs", options(nostack)); } }
-        panic!("KERNEL PAGE FAULT\nAddr: {:#x}\nError: {:?}\nIP: {:#x}\nCS: {:#x}\nCR3: {:#x}", 
+        panic!("KERNEL PAGE FAULT\nAddr: {:#x}\nError: {:?}\nIP: {:#x}\nCS: {:#x}\nCR3: {:#x}",
              cr2, error_code, stack_frame.instruction_pointer.as_u64(), stack_frame.code_segment, cr3);
     }
 }
@@ -1922,9 +1927,22 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if size == 0 || size > 0x200_0000 { frame.rax = ENOMEM as u64; return; }
             let num_pages = (size + 0xFFF) / 0x1000;
 
+            // M1-T6: an explicit address is used as-is (a fixed mapping), so it must name USER
+            // space: page-aligned, not the null page, no overflow, and the whole range below the
+            // canonical lower-half ceiling. Before, a non-canonical address panicked in
+            // VirtAddr::new (B05), and an upper-half one mapped a user page into the kernel's half
+            // (B06).
+            if addr != 0 {
+                let end = addr.checked_add((num_pages as u64) * 0x1000);
+                if addr & 0xFFF != 0 || addr < 0x1000 || end.map_or(true, |e| e > crate::uaccess::USER_TOP) {
+                    frame.rax = EINVAL as u64;
+                    return;
+                }
+            }
+
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
-            
+
             let task = &mut percpu.scheduler.tasks[curr_idx];
 
             if fd == -1 {
@@ -2022,13 +2040,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
         15 => { // SYS_RT_SIGRETURN — restore the context saved before the handler ran.
             let sp = frame.user_rsp;
-            if !is_valid_user_ptr(sp as *const u8, core::mem::size_of::<SigFrame>())
-                || !unsafe { crate::memory::user_addr_mapped(sp) }
-            {
-                frame.rax = EFAULT as u64;
-                return;
-            }
-            let sf = unsafe { (sp as *const SigFrame).read_volatile() };
+            // M1-T6: the whole frame is read through uaccess. The old check covered the range plus
+            // ONE page, so a frame straddling into an unmapped page, or a racing munmap, faulted the
+            // kernel.
+            let sf: SigFrame = match crate::uaccess::read_user(sp) {
+                Some(f) => f,
+                None => { frame.rax = EFAULT as u64; return; }
+            };
             frame.r15 = sf.r15; frame.r14 = sf.r14; frame.r13 = sf.r13; frame.r12 = sf.r12;
             frame.r10 = sf.r10; frame.r9 = sf.r9; frame.r8 = sf.r8;
             frame.rdi = sf.rdi; frame.rsi = sf.rsi; frame.rbp = sf.rbp; frame.rdx = sf.rdx;
@@ -3225,14 +3243,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // shredded, and there is by definition nobody left to join.
                 let ctid = task.clear_child_tid;
                 task.clear_child_tid = 0;
-                if ctid != 0
-                    && is_valid_user_ptr(ctid as *const u8, 4)
-                    // ★ The range check alone is not enough. A kernel-mode write to an unmapped
-                    // user address panics the MACHINE rather than killing this thread, and `ctid`
-                    // came from userspace — the thread could have unmapped its own stack since.
-                    && unsafe { crate::memory::user_addr_mapped(ctid) }
-                {
-                    unsafe { (ctid as *mut u32).write_volatile(0); }
+                // M1-T6: written through uaccess. `ctid` came from userspace, and the thread may
+                // have unmapped it since. The old range-plus-mapped check was a snapshot; a sibling
+                // munmap between check and write was still a kernel page fault and a panic. A
+                // refused or faulting write means there is no word to clear, and so no joiner to
+                // wake.
+                if ctid != 0 && crate::uaccess::write_user(ctid, &0u32) {
                     // FUTEX_WAKE on that word. Matched on cr3 as well as address so two processes
                     // at the same numeric address cannot cross-wake; threads share cr3, so a real
                     // joiner in this process does match.
@@ -3270,21 +3286,23 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let addr = arg2;
             match code {
                 0x1002 => { // ARCH_SET_FS
-                    unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(addr)); }
-                    frame.rax = 0;
+                    // M1-T6: user space only. A non-canonical value panicked the kernel inside
+                    // VirtAddr::new (B07). A kernel address would make user-mode %fs accesses
+                    // target kernel memory. Linux returns EPERM for addr >= TASK_SIZE.
+                    if addr >= crate::uaccess::USER_TOP {
+                        frame.rax = EPERM as u64;
+                    } else {
+                        unsafe { x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(addr)); }
+                        frame.rax = 0;
+                    }
                 },
                 0x1003 => { // ARCH_GET_FS
                     // SYSCALL does not swap FS, so the MSR still holds the caller's own base and is
                     // authoritative for the running task; `Process::saved_fs_base` is only the
                     // context-switch spill and can be stale while the task is on-CPU. `addr` is a
                     // userspace `unsigned long *`.
-                    if is_valid_user_ptr(addr as *const u8, 8) {
-                        let base = x86_64::registers::model_specific::FsBase::read().as_u64();
-                        unsafe { (addr as *mut u64).write_volatile(base); }
-                        frame.rax = 0;
-                    } else {
-                        frame.rax = EFAULT as u64;
-                    }
+                    let base = x86_64::registers::model_specific::FsBase::read().as_u64();
+                    frame.rax = if crate::uaccess::write_user(addr, &base) { 0 } else { EFAULT as u64 };
                 },
                 // ARCH_SET_GS / ARCH_GET_GS (0x1001 / 0x1004) stay refused deliberately. GS_BASE
                 // holds this core's `percpu` block while we are in kernel mode, so servicing a GS
@@ -4963,48 +4981,42 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
         // -----------------------------------------------------
         
         // Syscall 510: Get Directory Item Count
+        // 510: sys_fs_count(path_ptr, path_len) -> number of entries in the directory.
+        // M1-T6: the path pointer was dereferenced with NO check, so an unmapped address was a kernel
+        // page fault and a panic (B04). It is copied in through uaccess now: EFAULT, or EINVAL for
+        // non-UTF-8.
         510 => {
-            let path_ptr = arg1 as *const u8;
-            let path_len = arg2 as usize;
-            
-            // 🔥 FIX: Wrap raw slice creation in an unsafe block
-            let path_slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-            
-            if let Ok(path) = core::str::from_utf8(path_slice) {
-                let list = crate::vfs::VFS.list_dir(path);
-                frame.rax = list.len() as u64;
-            } else {
-                frame.rax = 0;
+            match crate::uaccess::user_str(arg1, arg2 as usize, 4096) {
+                Some(path) => frame.rax = crate::vfs::VFS.list_dir(&path).len() as u64,
+                None => frame.rax = if crate::uaccess::check(arg1, arg2 as usize, false) { EINVAL } else { EFAULT } as u64,
             }
         }
-        
-        // Syscall 511: Get Directory Item String by Index
+
+        // 511: sys_fs_get_name(index, buf_ptr, path_ptr, path_len, buf_len) -> bytes copied.
+        // M1-T6: both pointers were unchecked. The entry name was copied to `buf_ptr` with no length
+        // limit at all, which overflowed the caller's buffer and also let it target kernel memory
+        // (B03 copied into 0xffff900000000000). The name now goes out with copy_to_user, truncated to
+        // `buf_len` (a NEW 5th argument; libs/api passes buf.len()). The return value is the bytes
+        // actually copied. buf_len == 0 is EINVAL, so a stale caller that omits it is refused, not
+        // overrun.
         511 => {
             let index = arg1 as usize;
-            let buf_ptr = arg2 as *mut u8;
-            let path_ptr = arg3 as *const u8;
-            let path_len = arg4 as usize;
-            
-            // 🔥 FIX: Wrap raw slice creation in an unsafe block
-            let path_slice = unsafe { core::slice::from_raw_parts(path_ptr, path_len) };
-            
-            if let Ok(path) = core::str::from_utf8(path_slice) {
-                let list = crate::vfs::VFS.list_dir(path);
-                
-                if let Some(entry) = list.get(index) {
-                    let bytes = entry.as_bytes();
-                    
-                    // 🔥 FIX: Wrap the memory copy in an unsafe block
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());
-                    }
-                    
-                    frame.rax = bytes.len() as u64;
-                } else {
-                    frame.rax = 0;
+            let buf_len = frame.r8 as usize;
+            if buf_len == 0 { frame.rax = EINVAL as u64; return; }
+            let path = match crate::uaccess::user_str(arg3, arg4 as usize, 4096) {
+                Some(p) => p,
+                None => { frame.rax = EFAULT as u64; return; }
+            };
+            let list = crate::vfs::VFS.list_dir(&path);
+            match list.get(index) {
+                Some(entry) => {
+                    let n = entry.len().min(buf_len);
+                    frame.rax = match unsafe { crate::uaccess::copy_to_user(arg2, entry.as_ptr(), n) } {
+                        Ok(()) => n as u64,
+                        Err(()) => EFAULT as u64,
+                    };
                 }
-            } else {
-                frame.rax = 0;
+                None => frame.rax = 0,
             }
         }
         // 541: sys_file_size(path_ptr, path_len) -> i64 bytes, or -1 if missing / not a plain file.
@@ -6052,8 +6064,32 @@ fn iov_array_ok(iov_ptr: *const u64, iovcnt: usize) -> bool {
     true
 }
 
+/// Most bytes one read()/write() moves through the kernel bounce buffer. A larger request returns
+/// a short count, which POSIX allows. Every caller in the tree loops (std, musl, nyx-api's font
+/// and config readers) or reads small fixed buffers. It bounds kernel heap use per call (64 MiB
+/// heap).
+const UACCESS_BOUNCE_MAX: usize = 1 << 20;
+
+/// read(2) family, with a USER destination (read, readv per iovec, recvfrom). M1-T6: the data is
+/// produced into a kernel buffer, then delivered with ONE checked `copy_to_user`. The page-table
+/// check refuses kernel addresses (B01), and the fault fixup turns a racing munmap into EFAULT
+/// (B14). Before, the body wrote straight through the raw user pointer in five places.
 fn sys_read_internal(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
-    if !is_valid_user_ptr(buf_ptr, len) { return EFAULT as isize; }
+    if len == 0 { return 0; }
+    if !crate::uaccess::check(buf_ptr as u64, len, true) { return EFAULT as isize; }
+    let n = len.min(UACCESS_BOUNCE_MAX);
+    let mut kbuf: alloc::vec::Vec<u8> = alloc::vec![0u8; n];
+    let got = sys_read_kernel(fd, kbuf.as_mut_ptr(), n);
+    if got > 0 {
+        if unsafe { crate::uaccess::copy_to_user(buf_ptr as u64, kbuf.as_ptr(), got as usize) }.is_err() {
+            return EFAULT as isize;
+        }
+    }
+    got
+}
+
+/// The read(2) body, operating on a KERNEL buffer. Only `sys_read_internal` calls it.
+fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
     if len == 0 || fd >= FD_MAX { return EBADF as isize; }
     
     if KERNEL_CR3.load(Ordering::Relaxed) == 0 { return EBADF as isize; }
@@ -6205,8 +6241,20 @@ fn sys_read_internal(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
     EBADF as isize
 }
 
+/// write(2) family, with a USER source (write, writev per iovec, sendto). M1-T6: ONE checked
+/// `copy_from_user` into a kernel buffer first, so kernel memory can no longer be written OUT to a
+/// file or socket (B02: 64 kernel-image bytes leaked into a file), and a racing munmap is EFAULT.
 fn sys_write_internal(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
-    if !is_valid_user_ptr(buf_ptr, len) { return EFAULT as isize; }
+    if len == 0 { return 0; }
+    let n = len.min(UACCESS_BOUNCE_MAX);
+    match crate::uaccess::user_bytes(buf_ptr as u64, n) {
+        Some(kbuf) => sys_write_kernel(fd, kbuf.as_ptr(), n),
+        None => EFAULT as isize,
+    }
+}
+
+/// The write(2) body, operating on a KERNEL buffer. Only `sys_write_internal` calls it.
+fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     if len == 0 || fd >= FD_MAX { return EBADF as isize; }
     
     if KERNEL_CR3.load(Ordering::Relaxed) == 0 { return EBADF as isize; }
