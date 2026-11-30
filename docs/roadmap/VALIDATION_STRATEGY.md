@@ -162,7 +162,7 @@ Two further checks:
 
 ## 6. Hardware log (E4)
 
-Create `docs/hardware/TEST_LOG.md` at the first E4 session, with one row per session:
+The log is [`docs/hardware/TEST_LOG.md`](../hardware/TEST_LOG.md), created at the first E4 session (2026-11-30, M1-T5), with one row per checklist item per session:
 
 | Date | Build stamp | Commit | Checklist item | Observed | Result | Photo/video |
 |---|---|---|---|---|---|---|

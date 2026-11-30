@@ -4,6 +4,39 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-30: M1-T5 per-core CPU state (PR #15, three commits)
+
+**Commits.**
+
+| Commit | Part | What |
+|---|---|---|
+| `53dc687` | A | CR0 baseline on every core, the `wbinvd`, SMEP, and the per-core `[CPU n] inherited …` and `[CPU n] CR0=…` read-back. New `mtrr.rs`: the BSP snapshots its MTRRs and PAT, and each AP applies them (SDM 3A §12.11.7) before enabling caches. Toggles: `AP_CR0_FIX`, `ENABLE_SMEP` |
+| `590dd28` | B | Per-core IST stacks (#DF/NMI/#MC/#DB) replace the shared `static mut DF_STACK`. Handlers for `#DB` (kill a user process, panic in the kernel), NMI (halt if a panic is in progress), `#MC` (dump the banks, panic) and spurious `0xFF` (no EOI). CR4.MCE on every core |
+| `3a604b4` | C | `halt_other_cores()`: sets `PANIC_IN_PROGRESS`, NMIs all other cores, then busts the serial lock. Called from the panic handler and from `trigger_rsod`. New self-test case P01 |
+
+**Measured facts that corrected the spec's assumptions [M].**
+- **The APs' MTRRs were disabled.** They read `MTRRdef=0` (QEMU), while the BSP had `0xc06`. The spec's "INIT preserves the MTRRs" was false for our INIT-SIPI bring-up, and the MTRR sync was added because of it.
+- **The APs inherited** `CR0=0xe0000011` under QEMU TCG (caches off) and `0x80000011` under KVM and on hardware (caches on, but WP=0).
+- **The BSP inherited** `CR0=0x80010033` under QEMU and `0x80010013` on hardware, i.e. NE=0.
+
+**Results.**
+
+| Criterion | QEMU | Hardware |
+|---|---|---|
+| AC1: every core CD=0, NW=0, WP=1, SMEP=1 | ✔ under TCG (4 cores, C01) and on CI KVM (AMD EPYC 9V45) | ✔ on all 8 cores of a Dell with a 10th-gen i5 (`docs/hardware/TEST_LOG.md`) |
+| AC2: AP MTRRdef/PAT equal the BSP's | ✔ (`0xc06` / `0x7040600070406`) | ✔ on all 8 cores |
+| AC3: a fatal halts the other cores | ✔ P01 3/3 runs locally, and on CI | not run on hardware |
+| AC4: the smoke boot and all previously passing cases | ✔ Smoke under TCG and KVM. Full suite on CI: 15 cases, 0 mismatches. KVM subset: 4 cases, 0 mismatches | ✔ boot, Wi-Fi and HTTPS on hardware |
+
+**Other evidence.**
+- B08 now reports `[#DB debug] User Process Terminated` instead of `#NP err 0xa`.
+- **Harness bugs fixed during P01:**
+  - the three cores' NMI prints interleaved, now fixed with a lock-free turn flag;
+  - the parser started looking at `!!RSOD`, but the halts are printed before it.
+- **Not yet run:** a T5 boot on the Comet Lake dev laptop. The hardware session above used a different Dell (10th-gen i5 + GTX 1650).
+
+---
+
 ## 2026-11-29: M1-T4 SYSCALL/SYSRET hardening
 
 **Kernel changes** (`nyx-kernel/src/interrupts.rs`). Everything except `cld` sits behind `pub const HARDEN_SYSCALL_EXIT: bool = true`.
