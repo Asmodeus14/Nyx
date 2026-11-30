@@ -12,10 +12,9 @@
 #                  also checked under KVM on CI (build.yaml), where SYSRET semantics are the real
 #                  CPU's.
 #   B13            the canary.
+#   B01, B02       fixed by M1-T6 (uaccess: page-table check + bounce buffer in read/write).
 #   C01            fixed by M1-T5 (CR0 baseline + SMEP on every core, per-core read-back line).
 
-B01   # FAIL  read() wrote 64 bytes into the kernel heap (0x444444440000)       -> M1-T6
-B02   # FAIL  write() leaked 64 kernel-image bytes into a file                   -> M1-T6
 B03   # FAIL  syscall 511 copied a directory entry into a kernel address         -> M1-T6
 B04   # PANIC syscall 510, unmapped path: KERNEL PAGE FAULT at 0x700000000000    -> M1-T6
 B05   # PANIC mmap(non-canonical): VirtAddr::new panic                           -> M1-T6

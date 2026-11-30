@@ -20,6 +20,7 @@ pub mod apic;
 pub mod ioapic;
 pub mod smp;
 pub mod mtrr;
+pub mod uaccess;
 pub mod percpu;
 pub mod time;
 pub mod rtc;
