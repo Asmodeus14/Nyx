@@ -96,17 +96,27 @@ unsafe fn syscall_4(id: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
 }
 
 fn dir_count(path: &str) -> usize {
-    unsafe { syscall_2(510, path.as_ptr() as u64, path.len() as u64) as usize }
+    // 510 returns a count, or a negative errno cast to usize. Treat anything absurd as "nothing".
+    let n = sys_fs_count(path);
+    if n > 65_536 { 0 } else { n }
 }
 
+/// Entry names via `nyx_api::sys_fs_get_name`, which passes the buffer length.
+///
+/// ★ Regression fix. This called 511 through a private 4-argument `syscall_4` wrapper. M1-T6 gave
+/// 511 a 5th argument (the destination length; the kernel refuses 0 with EINVAL, so it can no
+/// longer overrun a caller's buffer). The private wrapper never passed it: every call returned
+/// EINVAL, and `&buf[..len]` with len = -22 as usize panicked, so Files crashed on open (exit 111).
+/// Using the shared wrapper keeps the ABI in one place, and any result outside `1..=buf.len()`
+/// (error, or end of list) is skipped, never sliced.
 fn get_directory_names(path: &str) -> Vec<String> {
     let mut files = Vec::new();
     let count = dir_count(path);
     for i in 0..count {
         let mut buf = [0u8; 256];
-        let len = unsafe { syscall_4(511, i as u64, buf.as_mut_ptr() as u64, path.as_ptr() as u64, path.len() as u64) };
-        if len > 0 {
-            if let Ok(s) = core::str::from_utf8(&buf[..len as usize]) { files.push(String::from(s)); }
+        let len = sys_fs_get_name(path, i, &mut buf);
+        if len > 0 && len <= buf.len() {
+            if let Ok(s) = core::str::from_utf8(&buf[..len]) { files.push(String::from(s)); }
         }
     }
     files
@@ -897,5 +907,23 @@ pub extern "C" fn _start() -> ! {
     nyx_gui::app::run(FilesApp::new());
 }
 
+/// Say WHY before exiting. It used to exit 111 silently, so a Files that never opened left nothing
+/// in the log to go on. Location only, no `format!`: allocating here could fail again, inside the
+/// panic.
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! { sys_exit(111); }
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    sys_print("[EXPLORER] panicked");
+    if let Some(l) = info.location() {
+        sys_print(" at ");
+        sys_print(l.file());
+        let mut b = [0u8; 12];
+        let mut n = l.line();
+        let mut i = b.len();
+        loop { i -= 1; b[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 || i == 0 { break; } }
+        sys_print(":");
+        sys_print(core::str::from_utf8(&b[i..]).unwrap_or("?"));
+    }
+    if let Some(m) = info.message().as_str() { sys_print(": "); sys_print(m); }
+    sys_print("\n");
+    sys_exit(111);
+}
