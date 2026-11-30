@@ -110,133 +110,75 @@ pub const FD_MAX: usize = 256;
 
 /// Load all PT_LOAD segments and collect the metadata the SysV auxv needs (PT_PHDR/PT_TLS).
 /// Static binaries only — PT_INTERP (dynamic) is rejected.
+/// Validate an ELF image for execution (M1-T7). It touches NO memory and changes no state, so
+/// `execve` calls it BEFORE tearing down the caller: a bad file is ENOEXEC to an intact caller.
+/// All the checking lives in `libs/elfload`, a no_std crate with 35 host unit tests plus a corpus
+/// of every real Nyx binary.
+pub fn parse_elf(file_data: &[u8]) -> Result<nyx_elfload::ElfImage<'_>, &'static str> {
+    nyx_elfload::parse(file_data, crate::uaccess::USER_TOP).map_err(|e| e.as_str())
+}
+
+/// Parse, then load: for callers with nothing to preserve (PID 1).
 pub fn load_elf_full(file_data: &[u8]) -> Result<LoadedElf, &'static str> {
-    // FIRST statement on purpose. A freeze with zero output cannot distinguish "the loader hung"
-    // from "the loader was never entered", and those point at completely different code.
-    // `bc` comes before `serial_println!` because it cannot be swallowed by the serial lock or
-    // the formatter, so the two together also say WHICH of those two swallowed a message.
+    let img = parse_elf(file_data)?;
+    load_parsed(file_data, &img)
+}
+
+/// Map and copy a PRE-VALIDATED image into the current address space.
+///
+/// M1-T7: every number used here comes from `ElfImage`, which `nyx_elfload::parse` validated:
+///   - every `offset + filesz` is inside `file_data`;
+///   - every `vaddr + memsz` is above the null page and below USER_TOP;
+///   - `filesz <= memsz`;
+///   - the entry point is inside an executable segment.
+/// The old loader re-read raw program headers and copied `p_offset..p_offset+p_filesz` straight
+/// out of the file buffer with NO bounds, so a crafted file made the kernel copy memory past the
+/// end of its buffer into the new process (SEC-08, B12).
+pub fn load_parsed(file_data: &[u8], img: &nyx_elfload::ElfImage<'_>) -> Result<LoadedElf, &'static str> {
     crate::serial::bc("(elf");
     crate::postmortem::mark(crate::postmortem::PM_ELF_ENTER);
     crate::serial_println!("[ELF] load_elf_full: {} bytes", file_data.len() as u32);
-    if file_data.len() < core::mem::size_of::<Elf64_Ehdr>() { return Err("File too small"); }
-    let header = unsafe { &*(file_data.as_ptr() as *const Elf64_Ehdr) };
-    if header.e_ident[0..4] != [0x7F, b'E', b'L', b'F'] { return Err("Invalid ELF Magic"); }
 
-    let ph_offset = header.e_phoff as usize;
-    let ph_size = header.e_phentsize as usize;
-
-    let mut tls: Option<TlsTemplate> = None;
-    let mut phdr_vaddr: u64 = 0;
-    // (page vaddr, union of p_flags of every PT_LOAD segment touching it). See the ★ block after
-    // the loop.
     let mut page_prot: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
+    for seg in img.loads() {
+        let (start_page, num_pages) = seg.pages();
 
-    for i in 0..header.e_phnum {
-        let offset = ph_offset + (i as usize * ph_size);
-        let phdr = unsafe { &*(file_data.as_ptr().add(offset) as *const Elf64_Phdr) };
+        crate::serial::bc(" map");
+        crate::serial::bc_hex(start_page);
+        crate::postmortem::mark_at(crate::postmortem::PM_ELF_MAP, start_page);
+        // Mapped RW+X first so the copy below can write it. The final protection is applied per
+        // page after every segment is in, because two segments can share a page.
+        crate::memory::allocate_user_pages_at(start_page, num_pages, true)?;
+        crate::serial::bc("=ok");
 
-        match phdr.p_type {
-            2 => { // PT_DYNAMIC — a static binary has none; presence implies dynamic linking.
-                return Err("Dynamic binaries unsupported (static only)");
+        crate::serial_println!(
+            "[ELF] LOAD vaddr={:#x} memsz={:#x} filesz={:#x} flags={} pages={}",
+            seg.vaddr, seg.memsz, seg.filesz, seg.flags, num_pages as u32);
+
+        for p in 0..num_pages {
+            let page = start_page + (p as u64) * 4096;
+            match page_prot.iter_mut().find(|e| e.0 == page) {
+                Some(e) => e.1 |= seg.flags,
+                None => page_prot.push((page, seg.flags)),
             }
-            3 => { // PT_INTERP — requires an ELF interpreter (ld.so); we are static-only.
-                return Err("PT_INTERP unsupported (static only)");
-            }
-            6 => { // PT_PHDR — tells us where the program headers are mapped in the image.
-                phdr_vaddr = phdr.p_vaddr;
-            }
-            7 => { // PT_TLS — thread-local storage init image.
-                tls = Some(TlsTemplate {
-                    vaddr: phdr.p_vaddr,
-                    filesz: phdr.p_filesz,
-                    memsz: phdr.p_memsz,
-                    align: phdr.p_align.max(1),
-                });
-            }
-            1 => { // PT_LOAD Segment
-                // PIE FIX: Allow modern GCC binaries to load at address 0x0.
-                // We only block them from loading into the Top Half (Kernel Space).
-                if phdr.p_vaddr >= 0x0000_7FFF_FFFF_FFFF {
-                    return Err("Security Violation: Cannot load into Kernel Space");
-                }
-
-                let start_page = phdr.p_vaddr & !0xFFF;
-                let end_page = (phdr.p_vaddr + phdr.p_memsz + 0xFFF) & !0xFFF;
-                let num_pages = ((end_page - start_page) / 4096) as usize;
-
-                // Mapped writable AND executable here regardless of p_flags; the real protection is
-                // applied in one pass after the loop. See the ★ block below for why it cannot be
-                // done here.
-                //
-                // Bracketed with the segment's own address: HelloC is the first binary to load
-                // anywhere near 0x400000 (every Nyx-native app links at 0x40000000), and
-                // `allocate_user_pages_at` deliberately KEEPS a pre-existing mapping rather than
-                // replacing it — so if something already owns these pages, the copy below writes
-                // straight through someone else's mapping. This says exactly which segment.
-                crate::serial::bc(" map");
-                crate::serial::bc_hex(start_page);
-                crate::postmortem::mark_at(crate::postmortem::PM_ELF_MAP, start_page);
-                crate::memory::allocate_user_pages_at(start_page, num_pages, true)?;
-                crate::serial::bc("=ok");
-
-                crate::serial_println!(
-                    "[ELF] LOAD vaddr={:#x} memsz={:#x} filesz={:#x} flags={} pages={}",
-                    phdr.p_vaddr, phdr.p_memsz, phdr.p_filesz, phdr.p_flags, num_pages as u32);
-
-                // Accumulate the UNION of p_flags per page as we go.
-                for p in 0..num_pages {
-                    let page = start_page + (p as u64) * 4096;
-                    match page_prot.iter_mut().find(|e| e.0 == page) {
-                        Some(e) => e.1 |= phdr.p_flags,
-                        None => page_prot.push((page, phdr.p_flags)),
-                    }
-                }
-
-                crate::serial::bc(" copy");
-                // The vaddr, not the page: the loop runs once per PT_LOAD and each pass
-                // overwrites the stage, so "died in a copy" is useless without knowing WHICH.
-                crate::postmortem::mark_at(crate::postmortem::PM_ELF_COPY, phdr.p_vaddr);
-                unsafe {
-                    let dest = phdr.p_vaddr as *mut u8;
-                    let src = file_data.as_ptr().add(phdr.p_offset as usize);
-                    core::ptr::copy_nonoverlapping(src, dest, phdr.p_filesz as usize);
-
-                    if phdr.p_memsz > phdr.p_filesz {
-                        let bss_start = dest.add(phdr.p_filesz as usize);
-                        let bss_len = phdr.p_memsz - phdr.p_filesz;
-                        core::ptr::write_bytes(bss_start, 0, bss_len as usize);
-                    }
-                }
-                crate::serial::bc("=ok");
-
-                // If no PT_PHDR was present, derive the phdr in-memory address from whichever
-                // PT_LOAD segment actually contains the program-header file range (the common case
-                // is the first LOAD at file offset 0, so phdr_vaddr = p_vaddr + e_phoff).
-                if phdr_vaddr == 0 {
-                    let ph_start = header.e_phoff;
-                    let ph_end = ph_start + (header.e_phnum as u64) * (header.e_phentsize as u64);
-                    if ph_start >= phdr.p_offset && ph_end <= phdr.p_offset + phdr.p_filesz {
-                        phdr_vaddr = phdr.p_vaddr + (ph_start - phdr.p_offset);
-                    }
-                }
-            }
-            _ => {}
         }
+
+        crate::serial::bc(" copy");
+        crate::postmortem::mark_at(crate::postmortem::PM_ELF_COPY, seg.vaddr);
+        // Bounds are proven by parse(): this slice cannot run past the file, which was B12.
+        let src = &file_data[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+        unsafe {
+            let dest = seg.vaddr as *mut u8;
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dest, src.len());
+            if seg.memsz > seg.filesz {
+                core::ptr::write_bytes(dest.add(seg.filesz as usize), 0, (seg.memsz - seg.filesz) as usize);
+            }
+        }
+        crate::serial::bc("=ok");
     }
 
-    // ★ Phase 3 step 3: apply each segment's real p_flags — but only AFTER every segment is
-    // loaded, and per PAGE rather than per segment. Both parts are load-bearing:
-    //
-    //  - This function writes the segment contents itself. Mapping .text read-only up front would
-    //    make our own `copy_nonoverlapping` fault in KERNEL mode, and a kernel-mode page fault
-    //    panics the whole machine rather than killing one process.
-    //  - ELF segments legitimately share a page — .rodata ending where .data or .tdata begins is
-    //    the ordinary case, already documented in memory.rs. Stamping one segment's flags onto a
-    //    shared page would revoke write access its neighbour needs, so each page gets the union of
-    //    every segment sitting on it. The union can only ever be more permissive, never less, so
-    //    this trades a little W^X strictness for never breaking a valid binary.
     crate::serial_println!("[ELF] segments loaded, entry={:#x}, protecting {} page(s)",
-        header.e_entry, page_prot.len() as u32);
+        img.entry, page_prot.len() as u32);
     if ENFORCE_ELF_PROT {
         const PF_X: u32 = 1;
         const PF_W: u32 = 2;
@@ -249,8 +191,6 @@ pub fn load_elf_full(file_data: &[u8]) -> Result<LoadedElf, &'static str> {
             unsafe { crate::memory::protect_user_range(*page, 1, w, x)? };
         }
         crate::serial::bc("<prot");
-        // A page that ends up both writable and executable defeats the point of the exercise. It is
-        // legal and we allow it, but it is worth naming rather than leaving silent.
         if wx_pages > 0 {
             crate::serial_println!(
                 "[ELF] {} page(s) are both writable and executable (segments sharing a page)",
@@ -262,15 +202,14 @@ pub fn load_elf_full(file_data: &[u8]) -> Result<LoadedElf, &'static str> {
     crate::postmortem::mark(crate::postmortem::PM_ELF_DONE);
     crate::serial_println!("[ELF] load complete — handing off to entry");
     Ok(LoadedElf {
-        entry: header.e_entry,
-        phdr_vaddr,
-        phent: header.e_phentsize as u64,
-        phnum: header.e_phnum as u64,
-        tls,
+        entry: img.entry,
+        phdr_vaddr: img.phdr_vaddr,
+        phent: img.phentsize,
+        phnum: img.phnum,
+        tls: img.tls.map(|t| TlsTemplate { vaddr: t.vaddr, filesz: t.filesz, memsz: t.memsz, align: t.align }),
     })
 }
 
-// SysV x86-64 auxv tags we populate.
 const AT_NULL: u64 = 0;
 const AT_PHDR: u64 = 3;
 const AT_PHENT: u64 = 4;

@@ -42,6 +42,7 @@ fn next_local_port() -> u16 {
 const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
+const ENOEXEC: i64 = -8;
 const EBADF: i64 = -9;
 const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
@@ -3099,6 +3100,20 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             crate::serial_println!("[EXEC] read returned {} bytes",
                 read.as_ref().map(|d| d.len()).unwrap_or(0) as u32);
             if let Some(elf_data) = read {
+                // M1-T7: PARSE BEFORE TEARDOWN. The whole image is validated (libs/elfload) while
+                // the caller's address space is still intact. A malformed file is ENOEXEC back to
+                // a LIVE caller. Before, the address space was shredded first, so any bad binary
+                // killed whoever exec'd it (case B11). After a successful parse, the only failure
+                // left is running out of memory while mapping.
+                let image = match crate::process::parse_elf(&elf_data) {
+                    Ok(img) => img,
+                    Err(why) => {
+                        crate::serial_println!("[EXEC] refused (caller intact): {}: {}", path_str, why);
+                        frame.rax = ENOEXEC as u64;
+                        return;
+                    }
+                };
+
                 let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                 let task = &mut percpu.scheduler.tasks[curr_idx];
 
@@ -3121,7 +3136,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 
                 // 5. Load the new ELF
-                if let Ok(loaded) = crate::process::load_elf_full(&elf_data) {
+                if let Ok(loaded) = crate::process::load_parsed(&elf_data, &image) {
                     let entry_point = loaded.entry;
                     let stack_base = 0x7FFF_0000_0000;
                     let stack_pages = 32;

@@ -43,6 +43,12 @@ jobs:
         chmod +x ./Build.sh
         ./Build.sh
 
+    # M1-T7 AC1: every executable the image ships must pass the validating ELF parser that execve
+    # now uses. Runs against the freshly built initrd tree. An empty corpus fails, so this step
+    # cannot pass vacuously.
+    - name: ELF corpus (every shipped binary passes libs/elfload)
+      run: NYX_ELF_CORPUS=$PWD/build_initrd,$PWD/tests/helloc cargo test --locked -p nyx-elfload real_binaries -- --nocapture
+
     - name: Fallback Kernel ELF Compilation
       run: cargo build --package nyx-kernel --release --target x86_64-unknown-none
 
