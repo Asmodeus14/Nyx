@@ -29,7 +29,7 @@ Each entry records one task: what changed, the commands run, and the exact resul
 - Full suite: 17 cases, 0 mismatches, locally and on CI (Intel Xeon 6975P-C).
 - Smoke boot passes. musl `smoke` 10/10 and `eventloop` 13/13.
 
-**Deviation awaiting sign-off.** B14 is a strict xfail assigned to M2, and REGRESSION_LOG has an OPEN security entry for it.
+**Deviation accepted by the user (2026-11-30).** B14 is a strict xfail assigned to M2 (TLB shootdown), and REGRESSION_LOG has an OPEN security entry for it.
 
 ---
 
