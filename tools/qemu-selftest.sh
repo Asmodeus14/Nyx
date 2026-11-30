@@ -32,7 +32,7 @@ IMAGE=${1:-$ROOT/target/x86_64-unknown-none/release/nyx-kernel.efi.img}
 XFAIL_FILE=${NYX_SELFTEST_XFAIL:-$ROOT/tools/selftest.xfail}
 OUT=${NYX_SELFTEST_OUT:-$ROOT/target/qemu-selftest}
 TIMEOUT=${NYX_SELFTEST_TIMEOUT:-45}
-ALL_CASES="B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14 C01 L01 P01"
+ALL_CASES="B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14 C01 L01 M02 M03 P01"
 # P01 (M1-T5 AC3): a deliberate kernel fatal must stop every other core. Judged here, from serial.
 P01_CORES=4   # -smp 4 in tools/qemu-smoke.sh
 P01_WAIT=${NYX_SELFTEST_P01_WAIT:-30}   # seconds QEMU keeps running, to see whether APs stay quiet

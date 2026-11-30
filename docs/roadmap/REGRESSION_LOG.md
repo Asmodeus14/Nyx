@@ -4,11 +4,13 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 ## Open regressions
 
-### OPEN (security): munmap without a cross-core TLB shootdown lets a sibling thread write into a freed frame (found by M1-T6 case B14)
+None.
+
+### Fixed (security): munmap without a cross-core TLB shootdown let a sibling thread write into a freed frame (found by M1-T6 case B14; fixed by M2-T2)
 
 | Since | Issue | Evidence | Status |
 |---|---|---|---|
-| Latent, structural (no TLB shootdown exists; ARCH audit) | `munmap` on one core invalidates that core's TLB only (`invlpg`). Another core running a sibling thread keeps the stale translation. Writes through it, by the kernel's copy or by plain user code, land in a frame the allocator has already freed. The allocator keeps its free-list "next" pointer in the freed frame itself, so the next allocation follows garbage and panics: `PhysAddr::new: physical addresses must not have any bits in the range 52 to 64 set` | B14 under TCG: **`-smp 4` PANIC 4/4** (3 local runs plus CI); **`-smp 1` PASS 2/2** (500 reads each, about 240 EFAULT per run). Single-core proves the uaccess fault fixup; the multi-core failure is the stale TLB. Under KVM on a real EPYC 7763 the race was NOT hit in one run (CI 46371810922). It is timing-dependent on real cores, so B14 runs in the TCG suite only | **OPEN, scheduled for M2** (TLB shootdown and ack, frame refcounts). B14 is a strict xfail; it turns red the day the shootdown lands. M1-T6's AC1 ("B14 PASS on -smp 4") cannot be met in M1 |
+| Latent, structural (no TLB shootdown exists; ARCH audit) | `munmap` on one core invalidates that core's TLB only (`invlpg`). Another core running a sibling thread keeps the stale translation. Writes through it, by the kernel's copy or by plain user code, land in a frame the allocator has already freed. The allocator keeps its free-list "next" pointer in the freed frame itself, so the next allocation follows garbage and panics: `PhysAddr::new: physical addresses must not have any bits in the range 52 to 64 set` | B14 under TCG: **`-smp 4` PANIC 4/4** (3 local runs plus CI); **`-smp 1` PASS 2/2** (500 reads each, about 240 EFAULT per run). Single-core proves the uaccess fault fixup; the multi-core failure is the stale TLB. Under KVM on a real EPYC 7763 the race was NOT hit in one run (CI 46371810922). It is timing-dependent on real cores, so B14 runs in the TCG suite only | **FIXED by M2-T2** (`nyx-kernel/src/tlb.rs`: NMI-delivered shootdown with acks; frames freed only after every core acks). **B14 -smp 4: 13/13 PASS.** New M02 (fork isolation) and M03 (mprotect) PASS 3/3. With `TLB_SHOOTDOWN=false`, M02/M03 FAIL (49,999,995 stale writes observed), which proves the tests detect it |
 
 A stale-TLB write never faults, so no fault fixup can catch it; only a shootdown can. Until M2, any multithreaded program that races `munmap` against its own memory accesses can corrupt kernel memory.
 
