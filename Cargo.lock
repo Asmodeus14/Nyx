@@ -1779,6 +1779,10 @@ name = "nyx-crypto"
 version = "0.1.0"
 
 [[package]]
+name = "nyx-elfload"
+version = "0.1.0"
+
+[[package]]
 name = "nyx-entity"
 version = "0.1.0"
 
@@ -1866,6 +1870,7 @@ dependencies = [
  "log",
  "noto-sans-mono-bitmap",
  "nyx-crypto",
+ "nyx-elfload",
  "pc-keyboard",
  "pic8259",
  "sha3",
