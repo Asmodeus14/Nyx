@@ -12,7 +12,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M1: Boundary Safety Net** |
-| Current task | **M1-T4**: ready to close. PR #14 is green, and KVM passes B08–B10 on AMD and Intel |
+| Current task | **M1-T5**: ready to close. PR #15 is green, and AC1/AC2 were verified on hardware (a Dell with a 10th-gen i5, all 8 cores) |
 | State | On `master`: M1-T1 (PR #8), the build fix (PR #9), M1-T2 (PR #10) the flaky-xfail follow-up (PR #11) and the STAR fix (PR #12). `master` `595bdd9` is green on both the TCG and KVM boot gates |
 | Next eligible task | M1-T2, after the user approves. It is independent of T1 per [DEPENDENCY_GRAPH](DEPENDENCY_GRAPH.md) |
 
@@ -26,8 +26,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | M1-T2 Headless QEMU smoke test | ✅ closed: PRs #10 and #11 merged | All four acceptance criteria met. CI gates on TCG; KVM runs as a known-flaky xfail |
 | KVM `#GP(0x28)` on `iretq` (#38) | ✅ fixed in `0811c85`, merged in PR #12 | STAR SYSRET base lacked RPL 3, so AMD ran user mode with SS `0x28`. 5/5 clean KVM boots; KVM is now a CI gate |
 | M1-T3 Ring-3 boundary self-tests | ✅ closed: PR #13 merged (`b094929`) | xfail measured: B01–B09, B11, B12, C01. B10 is a TCG false pass |
-| M1-T4 SYSCALL/SYSRET hardening | 🟢 ready to close (PR #14 green; KVM on AMD and Intel) | B08, B09 and B10 pass; the toggle is verified. One laptop sanity boot is recommended |
-| M1-T5 Per-core CPU state / CR0 / IST / SMEP | ⛔ blocked | Needs T3 |
+| M1-T4 SYSCALL/SYSRET hardening | ✅ closed: PR #14 merged (`ee8092c`). A laptop sanity boot is still recommended | B08, B09 and B10 pass; the toggle is verified. One laptop sanity boot is recommended |
+| M1-T5 Per-core CPU state / CR0 / IST / SMEP | 🟢 ready to close | C01 and P01 pass. Verified on hardware (`docs/hardware/TEST_LOG.md`). Not yet run on the Comet Lake dev laptop |
 | M1-T6 User-access layer | ⛔ blocked | Needs T5 (CR0.WP=1) |
 | M1-T7 Validating ELF / execve | ⛔ blocked | Needs T6 |
 | M2–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |

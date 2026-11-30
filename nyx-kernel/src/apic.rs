@@ -162,6 +162,29 @@ pub fn send_ipi(target_apic_id: u32, vector: u8) {
     }
 }
 
+/// NMI to every core except this one (M1-T5 panic halt). ICR: delivery mode NMI (100b << 8), level
+/// assert (bit 14), shorthand all-excluding-self (11b << 18); the vector field is ignored for NMI.
+/// An NMI is used because a fixed-vector IPI is masked at IF=0, which covers most kernel paths. A
+/// core spinning in a syscall would never see it.
+///
+/// Lock-free, allocation-free, and a no-op before the local APIC is mapped: it runs inside the
+/// panic handler. It does not wait on delivery status beyond a short bounded spin.
+pub fn send_nmi_all_others() {
+    let apic_virt = unsafe { LOCAL_APIC_VIRT };
+    if apic_virt == 0 { return; }
+    unsafe {
+        let icr_low = (apic_virt + ICR_LOW) as *mut u32;
+        let icr_high = (apic_virt + ICR_HIGH) as *mut u32;
+        let mut spins = 0u32;
+        while core::ptr::read_volatile(icr_low) & (1 << 12) != 0 && spins < 100_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        write_volatile(icr_high, 0);
+        write_volatile(icr_low, (0b11 << 18) | (1 << 14) | (0b100 << 8));
+    }
+}
+
 pub fn init_ap() {
     let apic_virt = get_apic_virt_base();
     unsafe {

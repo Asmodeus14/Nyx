@@ -355,6 +355,14 @@ pub extern "C" fn _start() -> ! {
         // B13 is the canary alone. C01 is judged by the HOST from the kernel's serial lines; the
         // guest only proves the boot reached ring 3.
         "B13" => { d.s("canary only"); true }
+        // P01 (M1-T5): a deliberate kernel fatal (SYS_FAULT_SELFTEST -> trigger_rsod). It does
+        // not return, so the host judges it from serial: the fatal report must appear, and every
+        // OTHER core must log `!NMI-HALT`, then stay silent.
+        "P01" => {
+            Line::new().s("[SELFTEST] P01: requesting a deliberate kernel fatal (syscall 555)").emit();
+            raw(555, 0x4E59_5846, 0, 0, 0, 0, 0);
+            d.s("syscall 555 RETURNED: the fatal self-test did not fire"); false
+        }
         "C01" => { d.s("host-checked (per-core CR0/CR4 serial lines)"); true }
         _ => { d.s("unknown case"); false }
     };

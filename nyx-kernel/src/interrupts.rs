@@ -671,7 +671,19 @@ lazy_static! {
         idt.alignment_check.set_handler_fn(alignment_check_handler);        // 17 #AC
         idt.stack_segment_fault.set_handler_fn(stack_segment_handler);      // 12 #SS
         idt.segment_not_present.set_handler_fn(segment_not_present_handler);// 11 #NP
-        
+
+        // M1-T5: the last architectural gaps. Each of these vectors had no gate, so they arrived
+        // as #NP or escalated to #DF. Each runs on its own per-core IST stack (gdt.rs).
+        unsafe {
+            idt.debug.set_handler_fn(debug_handler)                          // 1  #DB
+                .set_stack_index(gdt::DEBUG_IST_INDEX);
+            idt.non_maskable_interrupt.set_handler_fn(nmi_handler)           // 2  NMI
+                .set_stack_index(gdt::NMI_IST_INDEX);
+            idt.machine_check.set_handler_fn(machine_check_handler)          // 18 #MC
+                .set_stack_index(gdt::MACHINE_CHECK_IST_INDEX);
+        }
+        idt[0xFF].set_handler_fn(spurious_interrupt_handler);               // APIC spurious (SVR)
+
         unsafe {
             idt[0x40].set_handler_addr(VirtAddr::new(timer_interrupt_stub as *const () as u64));
             idt[0x41].set_handler_addr(VirtAddr::new(yield_interrupt_stub as *const () as u64));
@@ -858,6 +870,90 @@ fatal_user_exception!(bound_range_handler,           "#BR bound range exceeded")
 fatal_user_exception!(alignment_check_handler,       "#AC alignment check", err);
 fatal_user_exception!(stack_segment_handler,         "#SS stack segment fault", err);
 fatal_user_exception!(segment_not_present_handler,   "#NP segment not present", err);
+// M1-T5: #DB had no gate, so a debug trap surfaced as #NP(err 0xa, "vector 1 not present"). It is
+// now its own vector, on its own IST stack. From user mode (e.g. TF set; M1-T3 case B08) it kills
+// the process; from the kernel it panics, labelled "#DB".
+fatal_user_exception!(debug_handler,                 "#DB debug");
+
+/// Set by the panic and fatal-screen paths BEFORE they NMI every other core (M1-T5). An NMI that
+/// sees it halts that core for good, so nothing else runs, writes the scanout or prints after a
+/// panic.
+pub static PANIC_IN_PROGRESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Stop every other core, once, at the start of a fatal path (M1-T5). Called from the panic handler
+/// and from `trigger_rsod`. Set the flag FIRST, then NMI the others: each one halts in
+/// `nmi_handler`. Only the first caller sends the IPI, so a panic inside a panic does not
+/// re-broadcast. Lock-free.
+pub fn halt_other_cores() {
+    use core::sync::atomic::Ordering;
+    if !PANIC_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        crate::apic::send_nmi_all_others();
+        // Give the NMIs a moment to land (bounded spin; no timer is trustworthy here), then "bust"
+        // the serial lock. A core halted mid-print would otherwise hold it forever, and the
+        // `[PANIC] <file:line>` report after this would deadlock, losing the one line that says
+        // where. Worst case after busting: two lines interleave.
+        for _ in 0..2_000_000u32 { core::hint::spin_loop(); }
+        unsafe { crate::serial::SERIAL1.force_unlock(); }
+    }
+}
+
+/// NMI (vector 2), on IST2. Lock-free throughout: an NMI can interrupt ANY code, including code
+/// that holds the serial lock, the heap lock or the scheduler.
+extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
+    let apic = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
+    if PANIC_IN_PROGRESS.load(core::sync::atomic::Ordering::SeqCst) {
+        // Every other core arrives here at the same instant, and bc() writes byte by byte, so the
+        // lines interleaved into garbage on the first run. Take turns with a lock-free flag. The
+        // spin is bounded, so a wedged holder can cost at most a mangled line, never a hang.
+        use core::sync::atomic::Ordering;
+        static NMI_PRINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let mut spins = 0u32;
+        while NMI_PRINT.swap(true, Ordering::Acquire) && spins < 50_000_000 { core::hint::spin_loop(); spins += 1; }
+        crate::serial::bc("\n!NMI-HALT apic=");
+        crate::serial::bc_hex(apic);
+        crate::serial::bc("\n");
+        NMI_PRINT.store(false, Ordering::Release);
+        loop { unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)); } }
+    }
+    crate::serial::bc("\n!NMI (no panic in progress; ignored) apic=");
+    crate::serial::bc_hex(apic);
+    crate::serial::bc("\n");
+}
+
+/// #MC (vector 18), on IST3. Dump every bank whose STATUS has VAL (bit 63) set, then panic. The
+/// banks are MCi_STATUS = 0x401 + 4*i, with ADDR at +1 and MISC at +2, i < MCG_CAP[7:0]. CR4.MCE
+/// is set in init_syscalls only when CPUID reports MCE, and the MSRs are read only when it reports
+/// MCA.
+extern "x86-interrupt" fn machine_check_handler(frame: InterruptStackFrame) -> ! {
+    crate::serial::bc("\n!!MACHINE CHECK ip=");
+    crate::serial::bc_hex(frame.instruction_pointer.as_u64());
+    crate::serial::bc("\n");
+    let mca = unsafe { core::arch::x86_64::__cpuid(1).edx } & (1 << 14) != 0;
+    if mca {
+        use x86_64::registers::model_specific::Msr;
+        let banks = unsafe { Msr::new(0x179).read() } & 0xFF;
+        for i in 0..banks as u32 {
+            let status = unsafe { Msr::new(0x401 + 4 * i).read() };
+            if status & (1 << 63) != 0 {
+                crate::serial::bc(" MC bank ");
+                crate::serial::bc_hex(i as u64);
+                crate::serial::bc(" STATUS=");
+                crate::serial::bc_hex(status);
+                if status & (1 << 58) != 0 { // ADDRV
+                    crate::serial::bc(" ADDR=");
+                    crate::serial::bc_hex(unsafe { Msr::new(0x402 + 4 * i).read() });
+                }
+                crate::serial::bc("\n");
+            }
+        }
+    }
+    crate::postmortem::mark_why(crate::postmortem::WHY_PANIC, frame.instruction_pointer.as_u64());
+    panic!("EXCEPTION: #MC MACHINE CHECK\nIP: {:#x}", frame.instruction_pointer.as_u64());
+}
+
+/// The APIC spurious vector (SVR = 0x1FF, so vector 0xFF). It had no gate. A spurious interrupt
+/// is not in service, so it must NOT get an EOI: return and do nothing.
+extern "x86-interrupt" fn spurious_interrupt_handler(_frame: InterruptStackFrame) {}
 
 /// Tear down the currently-running user process (close FDs, shred its address space, mark Zombie) and
 /// hlt-loop until the scheduler switches away. Shared by the page-fault, #GP, and #UD handlers so a
@@ -1441,16 +1537,57 @@ pub fn init_syscalls() {
     KERNEL_CR3.store(cr3, Ordering::SeqCst);
 
     unsafe {
+        let apic_id = core::arch::x86_64::__cpuid(1).ebx >> 24;
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0);
-        cr0 &= !(1 << 2); 
-        cr0 |= (1 << 1) | (1 << 5); 
-        core::arch::asm!("mov cr0, {}", in(reg) cr0);
-
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4);
-        cr4 |= (1 << 9) | (1 << 10); 
+        // Evidence for M1-T5: what the firmware / AP trampoline left behind, BEFORE any change.
+        crate::serial_println!("[CPU {}] inherited CR0={:#x} CR4={:#x}", apic_id, cr0, cr4);
+
+        // APs only, and BEFORE caches are enabled: copy the BSP's MTRRs and PAT. INIT-SIPI left
+        // them disabled (MTRRdef=0, so all memory was uncached). See mtrr.rs.
+        let mtrr_synced = AP_CR0_FIX && crate::mtrr::apply_to_this_core();
+
+        if AP_CR0_FIX {
+            // Every core, BSP included (this runs on each). An AP leaves INIT with CD=NW=1 (caches
+            // off) and WP=0. WP=0 lets the kernel write through read-only (CoW) user mappings
+            // without faulting.
+            cr0 = (cr0 | CR0_PE | CR0_MP | CR0_ET | CR0_NE | CR0_WP | CR0_PG)
+                & !(CR0_CD | CR0_NW | CR0_EM | CR0_TS);
+        } else {
+            cr0 &= !CR0_EM;
+            cr0 |= CR0_MP | CR0_NE;
+        }
+        core::arch::asm!("mov cr0, {}", in(reg) cr0);
+        if AP_CR0_FIX && cr0 & CR0_CD == 0 {
+            // Caches were just enabled on this core. Flush anything cached while CD=1, the way the
+            // SDM's cache-enable sequence ends.
+            core::arch::asm!("wbinvd", options(nostack));
+        }
+
+        cr4 |= (1 << 9) | (1 << 10); // OSFXSR | OSXMMEXCPT
+        // CR4.MCE: deliver machine checks to the #MC handler. With MCE clear, a machine check SHUTS
+        // the core down. The BSP had it from firmware; the APs did not (inherited CR4=0x20).
+        if core::arch::x86_64::__cpuid(1).edx & (1 << 7) != 0 { cr4 |= 1 << 6; }
+        // SMEP: the kernel can no longer EXECUTE a user page. Only set it where CPUID reports it.
+        // SMAP stays off until M2 (the remaining user-access conversions).
+        let smep_supported = core::arch::x86_64::__cpuid_count(7, 0).ebx & (1 << 7) != 0;
+        if ENABLE_SMEP && smep_supported { cr4 |= CR4_SMEP; } else { cr4 &= !CR4_SMEP; }
         core::arch::asm!("mov cr4, {}", in(reg) cr4);
+
+        // The per-core read-back M1-T3 case C01 checks: CD=0, NW=0, WP=1, SMEP=1, and MTRRdef/PAT
+        // equal to the BSP's (Intel SDM Vol. 3A §12.11.8). The MSRs are read only when CPUID says
+        // they exist.
+        let mut cr0_now: u64;
+        core::arch::asm!("mov {}, cr0", out(reg) cr0_now);
+        let mut cr4_now: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4_now);
+        let edx1 = core::arch::x86_64::__cpuid(1).edx;
+        let mtrr_def = if edx1 & (1 << 12) != 0 { Msr::new(0x2FF).read() } else { 0 };
+        let pat = if edx1 & (1 << 16) != 0 { Msr::new(0x277).read() } else { 0 };
+        crate::serial_println!("[CPU {}] CR0={:#x} CR4={:#x} MTRRdef={:#x} PAT={:#x} (smep_cpuid={}, mtrr_synced={})",
+            apic_id, cr0_now, cr4_now, mtrr_def, pat, smep_supported, mtrr_synced);
 
         Efer::update(|flags| *flags |= EferFlags::SYSTEM_CALL_EXTENSIONS);
 
@@ -1489,6 +1626,24 @@ pub fn init_syscalls() {
 /// one line (FMASK = IF only, sigreturn RFLAGS unsanitised, no canonical-RIP check on exit). The
 /// `cld` in the entry stub is unconditional, because it cannot change any correct behaviour.
 pub const HARDEN_SYSCALL_EXIT: bool = true;
+
+/// M1-T5 toggles. `AP_CR0_FIX` sets CR0 to the long-mode baseline on every core: caches on
+/// (CD=NW=0), WP=1, x87/SSE native (NE, MP, ET), no EM/TS. `ENABLE_SMEP` sets CR4.SMEP wherever
+/// CPUID has it. Set either to false to roll that part back on its own.
+pub const AP_CR0_FIX: bool = true;
+pub const ENABLE_SMEP: bool = true;
+
+const CR0_PE: u64 = 1 << 0;
+const CR0_MP: u64 = 1 << 1;
+const CR0_EM: u64 = 1 << 2;
+const CR0_TS: u64 = 1 << 3;
+const CR0_ET: u64 = 1 << 4;
+const CR0_NE: u64 = 1 << 5;
+const CR0_WP: u64 = 1 << 16;
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
+const CR0_PG: u64 = 1 << 31;
+const CR4_SMEP: u64 = 1 << 20;
 
 /// IF | TF | DF | IOPL | NT | AC = 0x200 | 0x100 | 0x400 | 0x3000 | 0x4000 | 0x40000.
 pub const SYSCALL_FMASK: u64 = 0x47700;
