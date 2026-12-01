@@ -52,3 +52,26 @@ One row per checklist item per hardware session (`docs/roadmap/VALIDATION_STRATE
 | 6. Touchpad moves the pointer | ✔ (user-reported) |
 | 7. Files and apps open (new ELF loader, 510/511 listing) | ✔ (user-reported) |
 | 8. `fault panic` halts all cores (red screen holds) | ✔ (user-reported) |
+
+## 2026-12-01: M2-T2 TLB shootdown + shell z-order fix, session 3
+
+**Machine:** the Comet Lake development laptop (the same Dell as sessions 1 and 2).
+
+**The image.**
+- Local test branch `test/t2-plus-shell` at `0643926`: PR #19 (M2-T2, cross-core TLB shootdown) merged with PR #20 (window frames bleeding through windows above them; Files crashing on open since M1-T6).
+- File: `nyx-kernel.efi.img`, 25,231,360 bytes, built 2026-11-30 17:23 UTC, sha256 `25edf5cd9bec7ead…`.
+- QEMU pre-check: smoke 9/9; self-tests 6/6 with 0 mismatches (B14, M02, M03, canary, directory listing, per-core CPU); the overlap screenshot showed Files over Terminal with no Terminal frame lines showing through.
+- The code merged to `master` (`bfd84d5`) is identical to this tree. The only difference is the Files entry in `docs/roadmap/REGRESSION_LOG.md`, which was added while resolving the merge conflict.
+
+**Result: user-reported "all is good".** It was reported in words: no photos and no transcribed log lines this session.
+
+| Checklist item | Result |
+|---|---|
+| 1. Image flashed, build stamp matches | ✔ (user-reported) |
+| 2. Desktop, Wi-Fi, `get https://example.com` | ✔ (user-reported) |
+| 3. Overlapping windows: no frame bleed-through when raising either window | ✔ (user-reported) |
+| 4. Files opens and browses into a folder | ✔ (user-reported) |
+| 5. A few minutes of normal use (open and close apps, move windows) | ✔ (user-reported) |
+| 6. No `[TLB] shootdown ack TIMEOUT` or `[EXPLORER] panicked` in the kernel log | ✔ (user-reported) |
+
+**What this sign-off covers.** The NMI-delivered shootdown with acks runs under real desktop load on 8 real cores without a timeout. B14, M02 and M03 themselves have only been run under QEMU (TCG and KVM), not on this hardware.
