@@ -14,6 +14,7 @@ pub mod serial;
 pub mod interrupts;
 pub mod gdt;
 pub mod memory;
+pub mod frame_meta;
 pub mod allocator;
 pub mod acpi;
 pub mod apic;

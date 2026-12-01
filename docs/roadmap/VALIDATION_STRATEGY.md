@@ -76,7 +76,9 @@ nyx:  init: /mnt/nvme/etc/selftest exists → spawn Boundary.nyx <case>, wait, s
 | B14 | `read()` into a buffer that a sibling thread unmaps concurrently, ×500 | `EFAULT` or a full read; never a panic | SEC-01 race | PANIC (likely) |
 | C01 | Parse the per-core `[CPU n] CR0=… CR4=… MTRRdef=… PAT=…` lines | every core: CD=0, NW=0, WP=1, SMEP=1 (if CPUID), MTRRdef/PAT equal to the BSP's | ARCH-B1, SEC-05/11 | FAIL (line absent) |
 | S01 | 4 processes exchange 10⁵ IPC messages + futex wakes across cores | completes, no panic, heap-used delta < 1 MiB | SEC-09 | xfail until M2 |
-| M01 | 1,000 × (fork → child touches 64 pages → exit → wait) | frames-used returns to its baseline ±64 frames | ARCH-M2/M9 | xfail until M2 |
+| M01 | 1,000 × (fork → child touches 64 pages → exit → wait; the parent then touches them too) | frames-used returns to its baseline ±64 frames | ARCH-M2/M9 | **PASS since M2-T3** (pre-fix: 1,164 frames leaked per round) |
+| M04 | A child unmaps a page it shares copy-on-write with its parent, then fills 1 MiB of fresh memory; also with a second sharer | the parent's page is intact | ARCH-M2 | PASS (a regression guard: before M2-T3 CoW frames were never freed at all) |
+| P02 | Injected double free (syscall 555, mode 1) | the kernel panics with `[MM] double free of frame …` | ARCH-M9 | **PASS since M2-T3** (before, the free list was silently corrupted) |
 
 ### 4.1 Recorded outcomes on the current tip (M1-T3, 2026-11-29)
 

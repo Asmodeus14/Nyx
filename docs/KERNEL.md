@@ -135,7 +135,7 @@ Names are the `libs/api` wrappers.
 | 543–548, 569–571 | Wi-Fi | scan, list, connect, status, disconnect, radio on/off, RX counters and ring diagnostics |
 | 517–526, 567, 575 | system info / telemetry | hardware info, boot log, `sys_alloc_pages`, entity state, core count, context switches, system info, `sys_sleep_ms`, DSDT dump, `sys_get_metrics`, `sys_sched_*` (575 is op-multiplexed: scheduler stats, GPU health, keyboard repeat, `gpu retry`) |
 | 528, 550, 552–554 | clock | read the RTC, shift `CLOCK_REALTIME`, write the RTC, get / set the display time zone |
-| 551, 555, 556 | diagnostics | CMOS breadcrumb that survives a hang, deliberate-panic self-test, boot-screen mark handover |
+| 551, 555, 556 | diagnostics | CMOS breadcrumb that survives a hang, deliberate-panic self-test (555 with arg2 = 1: injected double free, selftest P02), boot-screen mark handover |
 | 557–565, 568 | ACPI, panel, power | backlight, panel probe/diag, ACPI log / probe / namespace walk, battery, EC dump, `sys_power` (shutdown / restart) |
 | 573–574 | quantum | `sys_quantum_enumerate`, `sys_quantum_info` — see [`quantum/syscalls.md`](quantum/syscalls.md) |
 | 566 | launch | `sys_launch_arg` |

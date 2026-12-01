@@ -6,6 +6,27 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 None.
 
+### Fixed by M2-T3: fork leaked 4.5 MiB per call; 1,000 forks crashed the kernel (found by case M01, 2026-12-01)
+
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| Latent, structural | Every fork leaked **1,164 frames** (4.5 MiB). About 1,100 were **kernel** page tables: `clone_user_address_space` deep-copied every present lower-half PML4 slot, and slots 0–6 hold the kernel image, the physical-memory map (`0x20000000000`) and the heap. Exit cannot free a table that still holds kernel entries, so they stayed forever. The rest: the 64 CoW pages M01 touches (the CoW fault always copied and never freed the original), plus the task's 4-page kernel stack and its PML4, which nothing ever freed | M01 on the pre-fix kernel (TCG, 2 GiB): `frames per round: 1164 1164 1164 1164 1164`; a temporary counter in the fork walk showed `tables=1101 … i4=[0, 1, 2, 3, 4, 5, 6, 32] physoff=0x20000000000`. Without M01's early abort, about 430 forks exhausted the guest: `fork FAILED: clone_user_address_space OOM`, then a kernel panic (`physical addresses must not have any bits in the range 52 to 64 set`) after the OOM path | **Fixed by M2-T3.** Fork shares kernel-only subtrees (an entry without the USER bit, at any level); per-frame refcounts let CoW frames be freed; the scheduler reclaims a dead task's kernel stack and its forked page-table root. **M01: 10 frames over 1,000 rounds, 5/5 runs** |
+
+**On hardware this was worse:** every app launch is a fork, and the deep copy probably scales with RAM. Not measured on the laptop.
+
+### Fixed by M2-T3: a task that blocks itself could sleep forever (lost wakeup in 7 syscall paths)
+
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| Latent, structural | `wait4`, `nanosleep`, futex wait, the input and IPC waits, the timed poll and `kernel_sleep_ms` wrote `state = Blocked` BEFORE `wake_tsc` and `wait_reason`, several with interrupts enabled. A timer tick between the two switched the task out as Blocked with no deadline, and nothing ever woke it | M01 under TCG hung in 5 of 6 runs once reclamation made each tick slightly longer. A diagnostic in the `wait4` loop showed the stuck task as `state=Blocked reason=None wake=0`, which only this window produces | **Fixed by M2-T3:** deadline and reason first, a compiler fence, then `Blocked`, at all 7 sites. M01 then PASSED 5/5. On the laptop it would have looked like a shell or app that occasionally never returns from a wait |
+
+### Fixed by M2-T3: smaller copy-on-write and reclamation defects
+
+- **Read-only pages became writable after a fork.** Fork marked every user page CoW, read-only text included, and the CoW fault then granted write. Now only writable pages become CoW; read-only ones are shared read-only.
+- **`mprotect(PROT_READ)` on a CoW page** kept the CoW bit, so the next write made the page writable despite `PROT_READ`. The CoW bit now means exactly "writable, copy deferred", and removing write clears it. `mprotect(PROT_WRITE)` on a frame that is still shared sets CoW, never WRITABLE.
+- **A dead task's slot could be recycled while it was still running on its stack** (`alloc_slot` took any `Empty` slot, including the current one). It now waits until the task is reclaimed.
+- **Stale-TLB write faults were fatal.** A write through a sibling core's stale read-only entry, after another core had already resolved the CoW, found a writable PTE and was reported as a segfault. It is now recognised as spurious and retried (user faults only on USER pages, so a user write to a writable kernel page is still a segfault).
+
 ### Fixed: Files (Explorer) crashed on open since M1-T6, from a 511 ABI change missed in one caller (found 2026-11-30 during the shell z-order work)
 
 | Since | Regression | Evidence | Status |

@@ -124,7 +124,8 @@ jobs:
       timeout-minutes: 10
       env:
         NYX_SMOKE_ACCEL: kvm
-        NYX_SELFTEST_CASES: "B08 B09 B10 B13 B14 M02 M03"   # B14/M02/M03 (M2-T2, TLB shootdown): with the fix they must pass on the real CPUs too. Pre-fix, B14 on real cores was timing-dependent, so it stayed TCG-only.
+        NYX_SELFTEST_CASES: "B08 B09 B10 B13 B14 M01 M02 M03 M04"   # M01/M04 (M2-T3): fork reclamation and CoW refcounts on real cores.
+        # B14/M02/M03 (M2-T2, TLB shootdown): with the fix they must pass on the real CPUs too. Pre-fix, B14 on real cores was timing-dependent, so it stayed TCG-only.
         NYX_SELFTEST_OUT: target/qemu-selftest-kvm
       run: bash tools/qemu-selftest.sh
 
