@@ -6,6 +6,14 @@ Every regression, failed check, or negative test run, with what it showed. A fai
 
 None.
 
+### Fixed: Files (Explorer) crashed on open since M1-T6, from a 511 ABI change missed in one caller (found 2026-11-30 during the shell z-order work)
+
+| Since | Regression | Evidence | Status |
+|---|---|---|---|
+| M1-T6 (`fa736b2`, merged in PR #16) | Opening **Files** panicked at once (exit code 111). M1-T6 gave syscall 511 a 5th argument (destination length; 0 → EINVAL). The `nyx-api` wrapper was updated, but **Explorer called 511 through a private `syscall_4` wrapper** and never passed it. Every call returned -22, and `&buf[..len]` with len = -22 as usize panicked | QEMU scripted session: `[EXPLORER] panicked at apps/explorer/src/main.rs:109` (the panic handler now prints its location; it used to exit silently). L01 did not catch it because L01 uses the updated wrapper | **Fixed on `fix/shell-zorder`.** Explorer uses `nyx_api::sys_fs_count`/`sys_fs_get_name` and skips any result outside `1..=buf.len()` |
+
+**Root cause of the miss.** The ABI change was checked by searching for the wrapper names and `syscall(511`, not the bare number. **Lesson:** when a syscall's arguments change, search for `<number>` across `apps/`, `libs/`, `tests/` and `vendor/nyx-std`, because private `syscall_N` wrappers exist.
+
 ### Fixed (security): munmap without a cross-core TLB shootdown let a sibling thread write into a freed frame (found by M1-T6 case B14; fixed by M2-T2)
 
 | Since | Issue | Evidence | Status |

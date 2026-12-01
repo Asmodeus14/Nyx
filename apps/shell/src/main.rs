@@ -4981,6 +4981,49 @@ pub extern "C" fn _start() -> ! {
 }
 
 /// One frame.
+/// Pixels where windows stacked ABOVE window `i` cover `i`'s chrome area (its caption line plus
+/// surface, with a 2 px margin for the hairline). Only OPAQUE upper surfaces count: a folded window
+/// is a caption line over the desktop, and an upper window's caption band is transparent. Its own
+/// chrome is drawn later, on top, anyway.
+fn save_occluded(canvas: &Canvas, clients: &[Client], i: usize, screen_w: usize, screen_h: usize)
+    -> Vec<(usize, usize, usize, usize, Vec<u32>)>
+{
+    let mut out = Vec::new();
+    let f = layout::window_footprint(clients[i].win.r);
+    let (fx0, fy0) = ((f.x - 2).max(0) as usize, (f.y - 2).max(0) as usize);
+    let (fx1, fy1) = (((f.right() + 2).max(0) as usize).min(screen_w), ((f.bottom() + 2).max(0) as usize).min(screen_h));
+    for c in clients.iter().skip(i + 1) {
+        if !c.win.exists || c.win.folded { continue; }
+        let u = c.win.r;
+        let x0 = (u.x.max(0) as usize).max(fx0);
+        let y0 = (u.y.max(0) as usize).max(fy0);
+        let x1 = (u.right().max(0) as usize).min(fx1);
+        let y1 = (u.bottom().max(0) as usize).min(fy1);
+        if x1 <= x0 || y1 <= y0 { continue; }
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut px = Vec::with_capacity(w * h);
+        for y in y0..y1 {
+            let row = y * canvas.width;
+            if row + x1 > canvas.buffer.len() { break; }
+            px.extend_from_slice(&canvas.buffer[row + x0..row + x1]);
+        }
+        out.push((x0, y0, w, h, px));
+    }
+    out
+}
+
+/// Put back what `save_occluded` copied, in the same order (later, i.e. higher, windows last).
+fn restore_occluded(canvas: &mut Canvas, saved: Vec<(usize, usize, usize, usize, Vec<u32>)>) {
+    for (x0, y0, w, h, px) in saved {
+        for r in 0..h {
+            let row = (y0 + r) * canvas.width;
+            let src = &px[r * w..(r + 1) * w];
+            if row + x0 + w > canvas.buffer.len() || src.len() < w { break; }
+            canvas.buffer[row + x0..row + x0 + w].copy_from_slice(src);
+        }
+    }
+}
+
 fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
     let screen_w = state.screen_w as usize;
     let screen_h = state.screen_h as usize;
@@ -5084,6 +5127,15 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
 
     // 4. Window chrome. There is barely any: a hairline round the surface, the corners carved to
     //    whatever is behind, and a caption line above with two controls that appear on hover.
+    //
+    //    ★ Z-ORDER. Chrome is drawn AFTER every window's content has been composited, so a lower
+    //    window's hairline, corners, caption line and title used to land ON TOP of the windows
+    //    stacked above it: a background window's frame showing through the window in front. Each
+    //    window's chrome is now drawn back to front, and the pixels where a window ABOVE it overlaps
+    //    are saved first and put back afterwards. At this point those pixels already hold that upper
+    //    window's finished content, because the composite is done. Its caption TEXT is painted here
+    //    too, per window, instead of in the end-of-frame batch, for the same reason. Only the
+    //    overlap is copied, so non-overlapping windows cost nothing extra.
     for i in 0..state.clients.len() {
         if !state.clients[i].win.exists {
             continue;
@@ -5091,6 +5143,9 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
         let r = state.clients[i].win.r;
         let folded = state.clients[i].win.folded;
         let focused = active == Some(i);
+        let mut win_labels: Vec<Label> = Vec::new();
+        let mut win_icons: Vec<IconDraw> = Vec::new();
+        let saved = save_occluded(&canvas, &state.clients, i, screen_w, screen_h);
 
         if !folded {
             // Round the composited quad. `ground_at` supplies the colour behind each carved pixel,
@@ -5177,7 +5232,7 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
         let name = String::from(state.clients[i].win.name());
         let cap_y = centre_text_y(cap.y, cap.h, tokens::CAPTION);
         let mut pen = cap.x + layout::caption_pad_x();
-        labels.push(Label {
+        win_labels.push(Label {
             x: pen,
             y: cap_y,
             style: tokens::CAPTION,
@@ -5214,7 +5269,7 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
                 theme.fg_4,
             );
             pen += d + layout::caption_gap();
-            labels.push(Label {
+            win_labels.push(Label {
                 x: pen,
                 y: cap_y,
                 style: tokens::B3,
@@ -5265,7 +5320,7 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
                         shapes::lerp_rgb(theme.surface, theme.wash, t),
                     );
                 }
-                icons_out.push(IconDraw {
+                win_icons.push(IconDraw {
                     id: match ctl {
                         Control::Fold => Icons::WIN_FOLD,
                         Control::Close => Icons::WIN_CLOSE,
@@ -5281,6 +5336,11 @@ fn render(state: &mut Shell, fb: &mut [u32], atlas: Option<&Atlas>) {
                 });
             }
         }
+        // This window's caption text and controls, now, so the restore below covers them too.
+        if !win_labels.is_empty() || !win_icons.is_empty() {
+            paint_text(atlas, &mut canvas, &win_labels, &win_icons);
+        }
+        restore_occluded(&mut canvas, saved);
     }
 
     // 5. Shadows, last, so each window's shadow falls on the windows BELOW it. Only the focused
