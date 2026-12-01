@@ -75,3 +75,25 @@ One row per checklist item per hardware session (`docs/roadmap/VALIDATION_STRATE
 | 6. No `[TLB] shootdown ack TIMEOUT` or `[EXPLORER] panicked` in the kernel log | ✔ (user-reported) |
 
 **What this sign-off covers.** The NMI-delivered shootdown with acks runs under real desktop load on 8 real cores without a timeout. B14, M02 and M03 themselves have only been run under QEMU (TCG and KVM), not on this hardware.
+
+## 2026-12-01: M2-T3 frame refcounts, CoW, reclamation, lost-wakeup fix, session 4
+
+**Machine:** the Comet Lake development laptop (the same Dell as sessions 1–3).
+
+**The image.**
+- Branch `m2/frame-refcount` at `f61274f` (PR #22). File: `nyx-kernel.efi.img`, 25,231,360 bytes, built 2026-12-01 07:12 UTC, sha256 `8fd8c9860cea7338…`.
+- QEMU pre-check: smoke 9/9; TCG suite 22/22 (M01 PASS 5/5, M04, P02); musl 10/10 + 13/13. CI: TCG 22/22, KVM 9/9 (M01 and M04 on real cores).
+- Merged to `master` as `1a98ebe` after this boot, with the same tree.
+
+**Result: user-reported "all is good".** It was reported in words: no photos, no memory figures and no transcribed log lines this session.
+
+| Checklist item | Result |
+|---|---|
+| 1. Image flashed, build stamp matches | ✔ (user-reported) |
+| 2. Desktop, Wi-Fi, `get https://example.com` | ✔ (user-reported) |
+| 3. Apps opened and closed repeatedly (every launch is a fork) | ✔ (user-reported) |
+| 4. System Monitor memory stays roughly flat across launches | ✔ (user-reported; no figures recorded) |
+| 5. About 5 minutes of normal use, nothing freezes | ✔ (user-reported) |
+| 6. No `[MM] BUG`, `[MM] reclaim` or `double free` in the kernel log | ✔ (user-reported) |
+
+**What this sign-off covers.** The new fork (kernel tables shared, not copied), the refcounted CoW fault, and the scheduler's reclamation of dead tasks all ran under real desktop use on 8 cores without a fault. M01's measured numbers come from QEMU and CI only. The per-launch memory saving on this machine was not measured.
