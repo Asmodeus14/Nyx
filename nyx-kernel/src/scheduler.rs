@@ -142,9 +142,13 @@ pub fn kernel_sleep_ms(ms: u64) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx < percpu.scheduler.tasks.len() {
                 let task = &mut percpu.scheduler.tasks[curr_idx];
-                task.state = TaskState::Blocked;
                 task.wake_tsc = wake_ms;
                 task.wait_reason = WaitReason::Timer;
+                // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                task.state = TaskState::Blocked;
             }
 
             core::arch::asm!("int 0x41");
@@ -314,10 +318,15 @@ impl Scheduler {
     /// here would be a process that silently ceased to exist, which is a far worse outcome than
     /// refusing the placement; every caller has somewhere else to put it.
     pub fn alloc_slot(&mut self, task: Process) -> Result<usize, Process> {
+        // M2-T3: only a slot whose dead owner has been fully RECLAIMED (stack, and root if it owns
+        // one; overwriting the record earlier would lose the root for good). An Empty task
+        // that is still current on this core is running on its own kernel stack until the next
+        // switch; overwriting its slot here would make the switch save that stack pointer into the
+        // NEW task. Reclamation happens on the next tick, so the wait is one tick at most.
         if let Some(i) = self
             .tasks
             .iter()
-            .position(|t| t.state == TaskState::Empty)
+            .position(|t| t.state == TaskState::Empty && t.stack_freed && (t.root_freed || !t.owns_address_space))
         {
             self.tasks[i] = task;
             return Ok(i);
@@ -380,6 +389,57 @@ impl Scheduler {
     /// Takes the stack pointer of the currently preempted process,
     /// selects the next ready process, swaps the hardware memory space (CR3),
     /// and returns the stack pointer of the new process.
+    /// M2-T3: free the kernel stack, and for a forked process the page-table root, of every dead
+    /// (`Empty`) task on this core other than `curr_idx`.
+    ///
+    /// Why only here, and only for non-current tasks: a task marked Empty (by `wait4`, possibly on
+    /// another core, or by its own thread exit) keeps running on its kernel stack and its cr3 until
+    /// this core switches away from it. Once it is not `core_task_idx` here, it never runs again.
+    ///
+    /// The root is freed only when NO other task on any core still uses that cr3, other than dead
+    /// ones already reclaimed: a thread may exit (Empty) while its siblings keep running in the same
+    /// address space, and a Zombie may still be current on its core.
+    ///
+    /// Never blocks: both frees use `try_lock`, and a busy lock just means "next tick".
+    fn reclaim_dead(&mut self, curr_idx: usize) {
+        for i in 0..self.tasks.len() {
+            if i == curr_idx || self.tasks[i].state != TaskState::Empty { continue; }
+            let t = &self.tasks[i];
+            let want_stack = !t.stack_freed;
+            let want_root = t.owns_address_space && !t.root_freed
+                && !self.cr3_in_use_elsewhere(t.cr3.as_u64(), i);
+            if !want_stack && !want_root { continue; }
+            // One lock acquisition for both, so they cannot be split across ticks.
+            let (top, cr3) = (t.kernel_stack_top, t.cr3.as_u64());
+            if !crate::memory::try_reclaim(if want_stack { top } else { 0 }, if want_root { cr3 } else { 0 }) {
+                return; // MEMORY_MANAGER busy: next tick
+            }
+            let t = &mut self.tasks[i];
+            if want_stack { t.stack_freed = true; }
+            if want_root { t.root_freed = true; }
+        }
+    }
+
+    /// Does any task other than `self.tasks[except]` still use `cr3`? A task counts unless it is
+    /// dead AND reclaimed (off-CPU for good). Scans every core, read-only, the way the exit path's
+    /// sibling check already does.
+    fn cr3_in_use_elsewhere(&self, cr3: u64, except: usize) -> bool {
+        let live = |t: &Process| t.cr3.as_u64() == cr3 && !(t.state == TaskState::Empty && t.stack_freed);
+        if self.tasks.iter().enumerate().any(|(i, t)| i != except && live(t)) { return true; }
+        let me = self as *const Scheduler;
+        unsafe {
+            let active = crate::smp::ACTIVE_CORES.load(Ordering::SeqCst);
+            if let Some(cores) = &*core::ptr::addr_of!(crate::percpu::PER_CPU) {
+                for c in 0..active.min(cores.len()) {
+                    let other = &cores[c].scheduler;
+                    if core::ptr::eq(other, me) { continue; }
+                    if other.tasks.iter().any(|t| live(t)) { return true; }
+                }
+            }
+        }
+        false
+    }
+
     pub fn schedule(&mut self, current_rsp: u64) -> u64 {
         // Adopt anything another core handed us. Must happen before the emptiness check below, or
         // a core whose only task arrives by handover would never pick it up.
@@ -416,6 +476,10 @@ impl Scheduler {
         // --- 2. SAVE HARDWARE STATE ---
         let logical_id = crate::percpu::current().logical_id as usize % 32;
         let curr_idx = self.core_task_idx[logical_id];
+
+        // M2-T3: give dead tasks' kernel stacks and page-table roots back. Only tasks that are NOT
+        // current here: those are off their stacks and their cr3.
+        self.reclaim_dead(curr_idx);
 
         if curr_idx < self.tasks.len() {
             let current_process = &mut self.tasks[curr_idx];

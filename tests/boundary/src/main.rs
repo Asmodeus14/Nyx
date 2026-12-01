@@ -411,6 +411,123 @@ fn m03() -> ! {
     child_report("M03", "mprotect read-only takes effect on every core", changed, r == 0 && changed == 0);
 }
 
+// --- M01 / M04 (M2-T3): per-frame refcounts --------------------------------------------------------
+
+const M01_PAGES: usize = 64;
+const M01_ITERS: usize = 1000;
+const M01_WARMUP: usize = 20;
+const M01_SLACK_FRAMES: i64 = 64;
+const M01_ABORT_FRAMES: i64 = 100_000; // ~400 MiB
+
+
+fn frames_used() -> i64 {
+    match sys_get_metrics() { Some(m) => (m.mem_used_bytes / 4096) as i64, None => -1 }
+}
+
+/// Write one byte into every page, so each page takes a write fault if it is copy-on-write.
+fn touch_pages(base: u64, pages: usize, v: u8) {
+    for p in 0..pages { unsafe { ((base + (p as u64) * 4096) as *mut u8).write_volatile(v); } }
+}
+
+static mut M01_BUF: u64 = 0;
+fn m01_child() -> ! { touch_pages(unsafe { M01_BUF }, M01_PAGES, 0x22); sys_exit(0); }
+
+/// One M01 round: fork; the child writes all 64 pages and exits; the parent waits, then writes all
+/// 64 pages itself. Before per-frame refcounts, the parent's write copied every page (its PTEs were
+/// still marked CoW) and the original frame was never freed: 64 frames leaked per round.
+fn m01_round() -> bool {
+    let st = in_child(m01_child);
+    touch_pages(unsafe { M01_BUF }, M01_PAGES, 0x11);
+    st == Some(0)
+}
+
+/// M01: 1,000 fork/touch/exit/wait rounds must not grow frames-used by more than 64 frames.
+fn m01() -> ! {
+    let a = raw(SYS_MMAP, 0, (M01_PAGES * 4096) as u64, PROT_RW, 0x22, u64::MAX, 0);
+    if is_err(a) { child_report("M01", "setup mmap failed", a, false); }
+    unsafe { M01_BUF = a as u64; }
+    touch_pages(a as u64, M01_PAGES, 0x11);
+    // Warm-up rounds first, so one-time growth (kernel Vecs, page tables) is not counted as a leak.
+    for _ in 0..M01_WARMUP { if !m01_round() { child_report("M01", "warm-up round failed", -1, false); } }
+    let base = frames_used();
+    if base < 0 { child_report("M01", "syscall 567 failed", base, false); }
+    // The cost of single rounds, so a leak is attributable from the log alone.
+    let mut per = Line::new();
+    per.s("[SELFTEST] child M01 frames per round (first 5):");
+    let mut prev = base;
+    for i in 0..5 {
+        if !m01_round() { child_report("M01", "round failed (fork/wait/child status)", i as i64, false); }
+        let now = frames_used();
+        per.s(" ").i(now - prev);
+        prev = now;
+    }
+    per.emit();
+    let mut at100 = 0i64;
+    for i in 5..M01_ITERS {
+        if !m01_round() { child_report("M01", "round failed (fork/wait/child status)", i as i64, false); }
+        if i == 99 { at100 = frames_used() - base; }
+        // A leaking kernel must FAIL this case, not run out of memory and panic. Stop well before
+        // the 2 GiB QEMU guest is exhausted.
+        if i % 50 == 0 && frames_used() - base > M01_ABORT_FRAMES {
+            Line::new().s("[SELFTEST] child M01 stopped after ").i(i as i64 + 1).s(" rounds: delta ")
+                .i(frames_used() - base).s(" frames").emit();
+            child_report("M01", "frames-used drift (aborted early)", frames_used() - base, false);
+        }
+    }
+    let delta = frames_used() - base;
+    Line::new().s("[SELFTEST] child M01 frames-used delta after 100 rounds: ").i(at100)
+        .s(", after ").i(M01_ITERS as i64).s(": ").i(delta).s(" (limit +-").i(M01_SLACK_FRAMES).s(")").emit();
+    child_report("M01", "frames-used drift", delta, delta.abs() <= M01_SLACK_FRAMES);
+}
+
+const M04_PAT: u8 = 0xA5;
+static mut M04_BUF: u64 = 0;
+
+fn m04_page_intact() -> bool {
+    let b = unsafe { M04_BUF } as *const u8;
+    (0..4096).all(|i| unsafe { b.add(i).read_volatile() } == M04_PAT)
+}
+
+/// The child unmaps the page it shares with its parent, then allocates and fills a lot of fresh
+/// memory. If the unmap wrongly freed the shared frame, that fresh memory reuses it and overwrites
+/// the parent's data.
+fn m04_unmapper() -> ! {
+    raw(SYS_MUNMAP, unsafe { M04_BUF }, 4096, 0, 0, 0, 0);
+    let n = 256usize;
+    let f = raw(SYS_MMAP, 0, (n * 4096) as u64, PROT_RW, 0x22, u64::MAX, 0);
+    if !is_err(f) {
+        for i in 0..n * 4096 { unsafe { ((f as u64 + i as u64) as *mut u8).write_volatile(0x5A); } }
+    }
+    sys_exit(0);
+}
+fn m04_idle() -> ! { sys_exit(0); }
+
+/// M04: a child unmapping a CoW-shared page must not free a frame the parent still maps. Runs it
+/// with two sharers (parent + one child) and with three (a second child holds a reference and
+/// exits after the unmapper).
+fn m04() -> ! {
+    let a = raw(SYS_MMAP, 0, 4096, PROT_RW, 0x22, u64::MAX, 0);
+    if is_err(a) { child_report("M04", "setup mmap failed", a, false); }
+    unsafe { M04_BUF = a as u64; }
+    for i in 0..4096 { unsafe { ((a as u64 + i) as *mut u8).write_volatile(M04_PAT); } }
+
+    // Two sharers.
+    let s1 = in_child(m04_unmapper);
+    let ok1 = s1 == Some(0) && m04_page_intact();
+    // Three sharers: the idle child forks first and is reaped after the unmapper.
+    let idle = sys_fork();
+    if idle == 0 { m04_idle(); }
+    let s2 = in_child(m04_unmapper);
+    let s3 = if idle > 0 { wait_child(idle) } else { None };
+    let ok2 = s2 == Some(0) && s3 == Some(0) && m04_page_intact();
+    // And the parent can still write its page afterwards.
+    unsafe { (a as u64 as *mut u8).write_volatile(M04_PAT); }
+    let ok3 = m04_page_intact();
+    Line::new().s("[SELFTEST] child M04 two-sharer intact=").i(ok1 as i64).s(" three-sharer intact=")
+        .i(ok2 as i64).s(" parent write after=").i(ok3 as i64).emit();
+    child_report("M04", "parent data intact after a child unmapped the shared page", 0, ok1 && ok2 && ok3);
+}
+
 /// L01 (M1-T6 AC4 equivalent): list /mnt/nvme/apps through 510/511, the syscalls Files and
 /// ImageViewer use, and find known bundles in it.
 fn l01() -> (bool, i64) {
@@ -508,7 +625,9 @@ pub extern "C" fn _start() -> ! {
         // guest only proves the boot reached ring 3.
         "B13" => { d.s("canary only"); true }
         "B14" => judge_return(in_child(b14), &mut d),
+        "M01" => judge_return(in_child(m01), &mut d),
         "M02" => judge_return(in_child(m02), &mut d),
+        "M04" => judge_return(in_child(m04), &mut d),
         // M03: PASS if the writer stopped (CHILD_PASS) OR the process was killed by the writer's
         // fault (status 0). A stale write after mprotect is CHILD_FAIL.
         "M03" => match in_child(m03) {
@@ -529,6 +648,13 @@ pub extern "C" fn _start() -> ! {
             Line::new().s("[SELFTEST] P01: requesting a deliberate kernel fatal (syscall 555)").emit();
             raw(555, 0x4E59_5846, 0, 0, 0, 0, 0);
             d.s("syscall 555 RETURNED: the fatal self-test did not fire"); false
+        }
+        // P02 (M2-T3 AC3): an injected double free (syscall 555, mode 1) must panic with a clear
+        // "[MM] double free of frame" message. Judged by the host from serial.
+        "P02" => {
+            Line::new().s("[SELFTEST] P02: requesting an injected double free (syscall 555 mode 1)").emit();
+            raw(555, 0x4E59_5846, 1, 0, 0, 0, 0);
+            d.s("syscall 555 RETURNED: the double free was not detected"); false
         }
         "C01" => { d.s("host-checked (per-core CR0/CR4 serial lines)"); true }
         _ => { d.s("unknown case"); false }

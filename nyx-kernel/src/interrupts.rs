@@ -1052,63 +1052,14 @@ extern "x86-interrupt" fn pf_handler(mut stack_frame: InterruptStackFrame, error
     let cr2 = x86_64::registers::control::Cr2::read().as_u64();
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
     
-    // 🚨 COPY-ON-WRITE (CoW) TRAP HANDLER 🚨
+    // COPY-ON-WRITE, and stale-TLB write faults. M2-T3 moved the logic into
+    // `memory::resolve_write_fault`, which decides by the frame's refcount whether to copy or to
+    // make the page writable in place, and takes MEMORY_MANAGER for the whole decision.
     if error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) && error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE) {
-        unsafe {
-            let offset = crate::memory::PHYS_MEM_OFFSET;
-            let pml4 = (cr3 + offset) as *mut u64;
-            
-            let i4 = (cr2 >> 39) & 0x1FF;
-            let i3 = (cr2 >> 30) & 0x1FF;
-            let i2 = (cr2 >> 21) & 0x1FF;
-            let i1 = (cr2 >> 12) & 0x1FF;
-
-            let pml4_entry = *pml4.add(i4 as usize);
-            if pml4_entry & 1 != 0 {
-                let pml3 = ((pml4_entry & 0x000FFFFF_FFFFF000) + offset) as *mut u64;
-                let pml3_entry = *pml3.add(i3 as usize);
-                if pml3_entry & 1 != 0 {
-                    let pml2 = ((pml3_entry & 0x000FFFFF_FFFFF000) + offset) as *mut u64;
-                    let pml2_entry = *pml2.add(i2 as usize);
-                    if pml2_entry & 1 != 0 && (pml2_entry & (1 << 7)) == 0 {
-                        let pt = ((pml2_entry & 0x000FFFFF_FFFFF000) + offset) as *mut u64;
-                        let pt_entry = *pt.add(i1 as usize);
-                        
-                        // Check if Bit 10 (CoW Flag) is set!
-                        if pt_entry & 0x400 != 0 {
-                            // 1. Allocate a fresh physical frame
-                            if let Some(new_frame) = crate::memory::allocate_frame() {
-                                let old_phys = pt_entry & 0x000FFFFF_FFFFF000;
-                                let new_phys = new_frame.start_address().as_u64();
-                                
-                                // 2. Copy the 4KB data from the old frame to the new frame
-                                core::ptr::copy_nonoverlapping(
-                                    (old_phys + offset) as *const u8,
-                                    (new_phys + offset) as *mut u8,
-                                    4096
-                                );
-                                
-                                // 3. Update the PTE: Point to new frame, clear CoW bit, set Writable bit
-                                let mut new_entry = (pt_entry & !0x000FFFFF_FFFFF000) | new_phys;
-                                new_entry &= !0x400; // Clear CoW
-                                new_entry |= 1 << 1; // Make Writable
-                                *pt.add(i1 as usize) = new_entry;
-                                
-                                // 4. Flush the specific TLB page and instantly resume the app!
-                                core::arch::asm!("invlpg [{}]", in(reg) cr2);
-                                // M2-T2: and on every other core running this address space. A
-                                // sibling thread's stale entry still maps the OLD shared frame,
-                                // read-only, so it would keep reading data this core no longer
-                                // writes.
-                                crate::tlb::shootdown(cr3, cr2 & !0xFFF, 1);
-                                
-                                if was_user { core::arch::asm!("swapgs", options(nostack)); }
-                                return; // 🚨 BYPASS THE CRASH AND RESUME!
-                            }
-                        }
-                    }
-                }
-            }
+        let user = error_code.contains(PageFaultErrorCode::USER_MODE);
+        if crate::memory::resolve_write_fault(cr3, cr2, user) != crate::memory::WriteFault::NotHandled {
+            if was_user { unsafe { core::arch::asm!("swapgs", options(nostack)); } }
+            return;
         }
     }
 
@@ -2882,9 +2833,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 if crate::memory::clone_user_address_space(parent.cr3, child.cr3).is_err() {
                     crate::serial_println!("[57] fork FAILED: clone_user_address_space OOM");
                     crate::memory::clear_user_address_space(child.cr3);
+                    // M2-T3: the child never ran, so its root and stack can go straight back.
+                    crate::memory::free_dead_task_now(child.cr3.as_u64(), child.kernel_stack_top);
                     frame.rax = (-12i64) as u64; // -ENOMEM
                     return;
                 }
+                // M2-T3: fork built this address space's root and top-level user tables, so the
+                // child owns them and they are freed when it is reaped.
+                child.owns_address_space = true;
 
                 // 🚨 CoW FIX: Flush the Parent's TLB!
                 // Since we just marked the parent's active pages as Read-Only, we MUST 
@@ -3711,10 +3667,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     loop {
                         let percpu = crate::percpu::current();
                         let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
-                        percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
                         percpu.scheduler.tasks[curr_idx].wake_tsc = wake_ms;
                         percpu.scheduler.tasks[curr_idx].wait_reason =
                             crate::scheduler::WaitReason::Timer;
+                        // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                        // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                        // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                        percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
                         core::arch::asm!("int 0x41");
                         if crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed) >= wake_ms { break; }
                         x86_64::instructions::hlt();
@@ -3767,11 +3727,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             let cap = match deadline { Some(d) => core::cmp::min(d, repoll), None => repoll };
                             let percpu = crate::percpu::current();
                             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
-                            percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
                             percpu.scheduler.tasks[curr_idx].wake_tsc = cap;
                             percpu.scheduler.tasks[curr_idx].wait_reason =
                                 crate::scheduler::WaitReason::Futex;
                             percpu.scheduler.tasks[curr_idx].futex_addr = uaddr;
+                            // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                            // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                            // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                            percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
 
                             core::arch::asm!("int 0x41");
 
@@ -3866,10 +3830,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         let now = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
                         let percpu = crate::percpu::current();
                         let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
-                        percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
                         percpu.scheduler.tasks[curr_idx].wake_tsc = now + 20; // re-scan every 20 ms
                         percpu.scheduler.tasks[curr_idx].wait_reason =
                             crate::scheduler::WaitReason::Child;
+                        // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                        // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                        // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                        percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
                         core::arch::asm!("int 0x41");
                         x86_64::instructions::hlt();
                     }
@@ -4908,9 +4876,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                     if curr_idx < percpu.scheduler.tasks.len() {
                         let task = &mut percpu.scheduler.tasks[curr_idx];
-                        task.state = crate::scheduler::TaskState::Blocked;
                         task.wake_tsc = deadline;
                         task.wait_reason = crate::scheduler::WaitReason::Input;
+                        // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                        // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                        // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                        task.state = crate::scheduler::TaskState::Blocked;
                     }
                     core::arch::asm!("int 0x41");
                 }
@@ -5495,6 +5467,19 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // Gated on a magic argument rather than a bare number so a wild syscall with a garbage
             // rax cannot bring the machine down. `trigger_rsod` is the non-unwinding path, which is
             // the one worth testing — it is what fatal GPU and filesystem errors are meant to call.
+            if arg1 == 0x4E59_5846 && arg2 == 1 {
+                // M2-T3 negative test (selftest P02): free the same frame twice. The second free
+                // must panic with "[MM] double free of frame ..." instead of corrupting the
+                // in-frame free list.
+                crate::serial_println!("[SELFTEST] double-free self-test requested by userspace");
+                if let Some(f) = crate::memory::allocate_frame() {
+                    crate::memory::deallocate_frame_for_selftest(f);
+                    crate::memory::deallocate_frame_for_selftest(f);
+                }
+                crate::serial_println!("[SELFTEST] double free was NOT detected");
+                frame.rax = EINVAL as u64;
+                return;
+            }
             if arg1 == 0x4E59_5846 { // "NYXF"
                 crate::serial_println!("[SELFTEST] fatal-screen self-test requested by userspace");
                 crate::trigger_rsod("Fatal screen self-test (syscall 555). Not a real fault.");
@@ -5777,10 +5762,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                     {
                         let task = &mut percpu.scheduler.tasks[curr_idx];
-                        task.state = crate::scheduler::TaskState::Blocked;
                         task.wake_tsc = wake_ms;
                         // Timer, so the input ISRs leave it alone. `sleep(n)` now means n.
                         task.wait_reason = crate::scheduler::WaitReason::Timer;
+                        // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                        // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                        // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                        task.state = crate::scheduler::TaskState::Blocked;
                     }
                     
                     // 2. Yield the CPU
@@ -5972,11 +5961,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             break;
                         }
 
-                        task.state = crate::scheduler::TaskState::Blocked;
                         task.wake_tsc = deadline;
                         // Ipc, so `ipc_send` wakes this task the moment a message lands — and the
                         // input ISRs, which no longer wake everything, leave it alone.
                         task.wait_reason = crate::scheduler::WaitReason::Ipc;
+                        // The deadline and reason are written BEFORE `Blocked`, and the fence keeps the compiler
+                        // from reordering them: a timer tick between the two used to switch this task out as Blocked
+                        // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                        task.state = crate::scheduler::TaskState::Blocked;
 
                         core::arch::asm!("int 0x41");
 

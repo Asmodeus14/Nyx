@@ -463,13 +463,27 @@ pub struct Process {
     /// whether input feels instant, and nothing could observe it before. Stamped wherever a task
     /// moves into `Ready`, consumed and cleared when it is picked.
     pub ready_tsc: u64,
+    /// M2-T3 reclamation. `true` only for a FORKED process: its page-table root and top-level user
+    /// tables are its own (fork made them), so they are freed once the task is reaped and nothing
+    /// else uses `cr3`. Threads share their creator's `cr3`, and boot tasks never die.
+    pub owns_address_space: bool,
+    /// The kernel stack has been unmapped and freed (only ever for an `Empty`, off-CPU task).
+    /// `alloc_slot` reuses a dead slot only after this, so a slot whose dead owner may still be
+    /// running on its stack is never overwritten.
+    pub stack_freed: bool,
+    /// The page-table root has been freed (or was never ours to free).
+    pub root_freed: bool,
 }
+
+/// Pages in every task's kernel stack (`allocate_kernel_stack(4)` below). Reclamation frees the
+/// same count.
+pub const KERNEL_STACK_PAGES: usize = 4;
 
 impl Process {
     pub fn new() -> Result<Self, &'static str> {
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         
-        let kernel_stack = crate::memory::allocate_kernel_stack(4);
+        let kernel_stack = crate::memory::allocate_kernel_stack(KERNEL_STACK_PAGES);
         let pml4_frame = crate::memory::allocate_frame().ok_or("OOM: CR3 allocation failed")?;
         crate::memory::clone_kernel_page_table(pml4_frame.start_address());
 
@@ -498,12 +512,15 @@ impl Process {
             saved_fs_base: 0,
             ready_tsc: 0,
             wait_reason: WaitReason::None,
+            owns_address_space: false,
+            stack_freed: false,
+            root_freed: false,
         })
     }
 
     pub fn new_thread(parent_cr3: PhysAddr) -> Result<Self, &'static str> {
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        let kernel_stack = crate::memory::allocate_kernel_stack(4);
+        let kernel_stack = crate::memory::allocate_kernel_stack(KERNEL_STACK_PAGES);
 
         Ok(Process {
             pid,
@@ -530,6 +547,9 @@ impl Process {
             saved_fs_base: 0,
             ready_tsc: 0,
             wait_reason: WaitReason::None,
+            owns_address_space: false,
+            stack_freed: false,
+            root_freed: false,
         })
     }
 
@@ -543,7 +563,7 @@ impl Process {
         static NEXT_IDLE_PID: AtomicU64 = AtomicU64::new(0xFFFF_0000);
         let pid = NEXT_IDLE_PID.fetch_add(1, Ordering::Relaxed);
 
-        let kernel_stack = crate::memory::allocate_kernel_stack(4);
+        let kernel_stack = crate::memory::allocate_kernel_stack(KERNEL_STACK_PAGES);
         let pml4_frame = crate::memory::allocate_frame().ok_or("OOM: CR3 allocation failed")?;
         crate::memory::clone_kernel_page_table(pml4_frame.start_address());
 
@@ -572,6 +592,9 @@ impl Process {
             saved_fs_base: 0,
             ready_tsc: 0,
             wait_reason: WaitReason::None,
+            owns_address_space: false,
+            stack_freed: false,
+            root_freed: false,
         })
     }
 }

@@ -92,6 +92,10 @@ pub struct BootInfoFrameAllocator {
     current_offset: u64,
     phys_offset: VirtAddr,
     recycled_frames: Option<PhysFrame>,
+    /// M2-T3: the per-frame refcount table is carved from the END of this region, so the bump
+    /// allocator treats `meta_lo` as the region's end. `usize::MAX` if there is no table.
+    meta_region: usize,
+    meta_lo: u64,
 }
 
 impl BootInfoFrameAllocator {
@@ -106,12 +110,82 @@ impl BootInfoFrameAllocator {
             .sum();
         FRAMES_TOTAL.store(total, core::sync::atomic::Ordering::Relaxed);
 
-        BootInfoFrameAllocator {
-            memory_map, current_region: 0, current_offset: 0, phys_offset, recycled_frames: None
+        let mut a = BootInfoFrameAllocator {
+            memory_map, current_region: 0, current_offset: 0, phys_offset, recycled_frames: None,
+            meta_region: usize::MAX, meta_lo: 0,
+        };
+        a.carve_frame_meta();
+        a
+    }
+
+    /// M2-T3: reserve and install the per-frame refcount table (see `frame_meta`), before the first
+    /// frame is handed out, so every frame this allocator ever returns has a slot.
+    ///
+    /// It is carved from the END of the largest usable region above 1 MiB. The end, so the bump
+    /// pointer (which walks each region from its start) simply stops short of it; the largest
+    /// region, so it cannot take a small one away entirely.
+    unsafe fn carve_frame_meta(&mut self) {
+        let max_end = self.memory_map.iter()
+            .filter(|r| r.kind == MemoryRegionKind::Usable)
+            .map(|r| r.end).max().unwrap_or(0);
+        let size = (crate::frame_meta::table_bytes(max_end) + 4095) & !4095;
+        let best = self.memory_map.iter().enumerate()
+            .filter(|(_, r)| r.kind == MemoryRegionKind::Usable && r.start >= LOW_MEM_RESERVED)
+            .filter(|(_, r)| r.end - r.start >= size * 2)
+            .max_by_key(|(_, r)| r.end - r.start)
+            .map(|(i, _)| i);
+        let i = match best {
+            Some(i) => i,
+            None => {
+                crate::serial_println!("[MM] no usable region can hold the {} KiB frame refcount table: refcounts OFF", size / 1024);
+                return;
+            }
+        };
+        let lo = self.memory_map[i].end - size;
+        core::ptr::write_bytes((self.phys_offset.as_u64() + lo) as *mut u8, 0, size as usize);
+        crate::frame_meta::install(self.phys_offset.as_u64() + lo, max_end / 4096);
+        self.meta_region = i;
+        self.meta_lo = lo;
+        let frames = size / 4096;
+        for f in 0..frames { crate::frame_meta::on_alloc(lo + f * 4096); }
+        FRAMES_USED.fetch_add(frames, core::sync::atomic::Ordering::Relaxed);
+        crate::serial_println!("[MM] frame refcount table: {} frames covered, {} KiB at phys {:#x}",
+            max_end / 4096, size / 1024, lo);
+    }
+
+    /// Where the bump allocator must stop in region `i`.
+    #[inline]
+    fn region_end(&self, i: usize) -> u64 {
+        if i == self.meta_region { self.meta_lo } else { self.memory_map[i].end }
+    }
+
+    /// Free a frame this caller owns EXCLUSIVELY (refcount 1): a page table, an SHM frame, a page
+    /// that was never shared. A double free panics; a frame that is still shared is kept (leaked)
+    /// and reported. Shared user pages go through `release_frame` instead.
+    pub fn deallocate_frame(&mut self, frame: PhysFrame) {
+        if !crate::frame_meta::enabled() || crate::frame_meta::on_exclusive_free(frame.start_address().as_u64()) {
+            self.push_free(frame);
         }
     }
 
-    pub fn deallocate_frame(&mut self, frame: PhysFrame) {
+    /// Drop one reference to a user page and free it when the last one goes. `was_cow` is only
+    /// consulted when refcounts are OFF: then a CoW page cannot be known to be unshared, and is
+    /// kept, which is the pre-M2-T3 behaviour. Returns whether the frame was freed.
+    pub fn release_frame(&mut self, frame: PhysFrame, was_cow: bool) -> bool {
+        let phys = frame.start_address().as_u64();
+        if !crate::frame_meta::enabled() {
+            if was_cow { return false; }
+            self.push_free(frame);
+            return true;
+        }
+        match crate::frame_meta::dec(phys) {
+            Some(0) => { self.push_free(frame); true }
+            _ => false,
+        }
+    }
+
+    /// Put a frame on the in-frame free list. No checks: callers have done them.
+    fn push_free(&mut self, frame: PhysFrame) {
         let phys_addr = frame.start_address().as_u64();
         let virt_addr = self.phys_offset + phys_addr;
         let ptr = virt_addr.as_mut_ptr() as *mut u64;
@@ -152,7 +226,7 @@ impl BootInfoFrameAllocator {
                     target_addr += alignment - remainder;
                 }
 
-                if target_addr + size <= region.end {
+                if target_addr + size <= self.region_end(self.current_region) {
                     if below_4gb && (target_addr + size) > 0x1_0000_0000 {
                         self.current_region += 1;
                         self.current_offset = 0;
@@ -162,6 +236,7 @@ impl BootInfoFrameAllocator {
                     // Found a suitable block
                     self.current_offset = (target_addr - region.start) + size;
                     FRAMES_USED.fetch_add(num_frames as u64, core::sync::atomic::Ordering::Relaxed);
+                    for f in 0..num_frames as u64 { crate::frame_meta::on_alloc(target_addr + f * 4096); }
                     return Some(PhysFrame::containing_address(PhysAddr::new(target_addr)));
                 }
             }
@@ -232,6 +307,7 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
                 else { self.recycled_frames = Some(PhysFrame::containing_address(PhysAddr::new(next_addr))); }
             }
             FRAMES_USED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            crate::frame_meta::on_alloc(phys_addr);
             return Some(frame);
         }
 
@@ -243,9 +319,10 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
                 // namespace (and whatever else landed there) on every boot.
                 if skip_low_memory(region.start, region.end, &mut self.current_offset) {
                     let target_addr = region.start + self.current_offset;
-                    if target_addr + 4096 <= region.end {
+                    if target_addr + 4096 <= self.region_end(self.current_region) {
                         self.current_offset += 4096;
                         FRAMES_USED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        crate::frame_meta::on_alloc(target_addr);
                         return Some(PhysFrame::containing_address(PhysAddr::new(target_addr)));
                     }
                 }
@@ -537,21 +614,31 @@ pub unsafe fn protect_user_range(
         }
     }
 
+    // M2-T3: under MEMORY_MANAGER, so the refcount read below cannot race a fork of this address
+    // space. Dropped before the shootdown, which must never be sent with it held.
+    let guard = MEMORY_MANAGER.lock();
     for i in 0..num_pages {
         let v = start + (i as u64) * 4096;
         let pte = match pte_for(cr3, v) { Some(p) => p, None => return Err("range changed") };
         let mut e = *pte;
 
-        // ★ Never grant WRITABLE on a copy-on-write page. The CoW bit (0x400) means this frame is
-        // shared with another address space, and the write FAULT is what triggers the private copy.
-        // Setting the writable bit here would let the write land in the shared frame and silently
-        // corrupt the other process — data loss with no crash to point at it. The CoW fault handler
-        // grants writability itself on first write, which is the only correct moment for it.
-        let is_cow = e & 0x400 != 0;
+        // ★ Never grant WRITABLE on a frame another address space still maps: the write would land
+        // in the shared frame and silently corrupt the other process. Such a page gets the CoW bit
+        // instead, and its first write takes the fault that makes the private copy.
+        //
+        // M2-T3: the CoW bit now means exactly "writable, copy deferred". Removing write therefore
+        // removes CoW too; before, a CoW page made read-only kept the bit, and the fault handler
+        // then made it writable on the next write despite PROT_READ.
         if write {
-            if !is_cow { e |= 1 << 1; }
+            let shared = is_counted_user_leaf(e)
+                && crate::frame_meta::count(e & PHYS_MASK).map_or(e & PTE_COW != 0, |c| c > 1);
+            if shared {
+                e = (e & !PTE_WRITABLE) | PTE_COW;
+            } else {
+                e = (e & !PTE_COW) | PTE_WRITABLE;
+            }
         } else {
-            e &= !(1 << 1);
+            e &= !(PTE_WRITABLE | PTE_COW);
         }
 
         // Bit 63 = NX. Safe to set: EFER.NXE is enabled on the BSP by the bootloader and on every
@@ -561,6 +648,7 @@ pub unsafe fn protect_user_range(
         *pte = e;
         core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
     }
+    drop(guard);
     // M2-T2: the other cores too. Otherwise a sibling thread keeps WRITING through a stale entry
     // to a page mprotect just made read-only (or executes one just made NX).
     crate::tlb::shootdown(cr3, start, num_pages as u64);
@@ -613,6 +701,131 @@ pub fn allocate_frame() -> Option<PhysFrame> {
     lock.as_mut().and_then(|sys| sys.frame_allocator.allocate_frame())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
+// M2-T3: reclaiming a dead task's kernel stack and page-table root.
+//
+// Before this, a reaped task stayed a tombstone holding both forever: 4 stack frames + the PML4 +
+// its top-level user tables, about 7 frames per fork (measured by M01 once the CoW and kernel-table
+// leaks were fixed). They can only be freed once the task is OFF its core, since a dying task runs
+// on that stack and that cr3 until the next switch, so the scheduler calls these for dead tasks
+// that are not current (see `Scheduler::reclaim_dead`).
+// ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// Unmap and free the `KERNEL_STACK_PAGES` pages below `top`. Kernel stacks live in the upper half,
+/// whose page tables every address space shares, so this removes them everywhere. Their virtual
+/// range is never reused (`allocate_kernel_stack` only bumps), so no core can reach the freed
+/// frames through it.
+fn free_kernel_stack_locked(system: &mut MemorySystem, top: u64) {
+    if top == 0 { return; }
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    for p in 0..crate::process::KERNEL_STACK_PAGES as u64 {
+        let va = top - (p + 1) * 4096;
+        unsafe {
+            if let Some(pte) = pte_for(cr3, va) {
+                let phys = *pte & PHYS_MASK;
+                *pte = 0;
+                core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+                system.frame_allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys)));
+            }
+        }
+    }
+}
+
+/// Does the private table `table` (at `level`: 3 = PDPT, 2 = PD, 1 = PT), or any private table
+/// below it, still map a USER leaf?
+unsafe fn private_has_user_leaf(table: u64, level: u32) -> bool {
+    let t = (table + PHYS_MEM_OFFSET) as *const u64;
+    for i in 0..512 {
+        let e = *t.add(i);
+        if e & PTE_PRESENT == 0 || e & PTE_USER == 0 { continue; }
+        if level == 1 || e & PTE_HUGE != 0 { return true; }
+        let c = e & PHYS_MASK;
+        if crate::frame_meta::is_private_table(c) && private_has_user_leaf(c, level - 1) { return true; }
+    }
+    false
+}
+
+/// Free the private table `table` and every private table below it. Entries leading to any other
+/// table (the kernel's, shared by every address space) are left alone.
+unsafe fn free_private_tables(system: &mut MemorySystem, table: u64, level: u32) {
+    if level > 1 {
+        let t = (table + PHYS_MEM_OFFSET) as *const u64;
+        for i in 0..512 {
+            let e = *t.add(i);
+            if e & PTE_PRESENT == 0 || e & PTE_USER == 0 || e & PTE_HUGE != 0 { continue; }
+            let c = e & PHYS_MASK;
+            if crate::frame_meta::is_private_table(c) { free_private_tables(system, c, level - 1); }
+        }
+    }
+    system.frame_allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(table)));
+}
+
+/// Free a dead, FORKED address space's remaining page tables and its PML4.
+///
+/// Its user memory was released by `clear_user_address_space` at exit. What survives that are the
+/// tables fork made which also hold SHARED kernel entries (the lower half mixes the two: the
+/// program region at 0x4000_0000 sits next to a kernel mapping at 0x7E00_0000), since exit cannot
+/// free a table that is not empty. Only tables fork marked private (`frame_meta::set_private_table`)
+/// are freed; kernel tables reached through them never are. If a user leaf is somehow still
+/// present, the root is leaked instead and reported: freeing those tables would strand the
+/// leaves' frame references.
+fn free_address_space_root_locked(system: &mut MemorySystem, cr3: u64) {
+    unsafe {
+        let pml4 = (cr3 + PHYS_MEM_OFFSET) as *mut u64;
+        for i4 in 0..256 {
+            let e = *pml4.add(i4);
+            if e & PTE_PRESENT == 0 || e & PTE_USER == 0 { continue; }
+            let c = e & PHYS_MASK;
+            if crate::frame_meta::is_private_table(c) && private_has_user_leaf(c, 3) {
+                crate::serial_println!("[MM] reclaim: address space {:#x} still maps user memory (slot {}); leaking its root", cr3, i4);
+                return;
+            }
+        }
+        for i4 in 0..256 {
+            let e = *pml4.add(i4);
+            if e & PTE_PRESENT == 0 || e & PTE_USER == 0 { continue; }
+            let c = e & PHYS_MASK;
+            if crate::frame_meta::is_private_table(c) {
+                *pml4.add(i4) = 0;
+                free_private_tables(system, c, 3);
+            }
+        }
+        system.frame_allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(cr3)));
+    }
+}
+
+/// Called from the SCHEDULER, at interrupt level: free a dead task's kernel stack (`stack_top`,
+/// 0 = skip) and/or a dead forked address space's root (`cr3`, 0 = skip), under ONE acquisition.
+/// Never blocks on `MEMORY_MANAGER`: the code this core interrupted may hold it (a kernel task
+/// allocating, say), and waiting would deadlock the core against itself. `false` means "busy,
+/// nothing was done, try again on the next tick".
+pub fn try_reclaim(stack_top: u64, cr3: u64) -> bool {
+    match MEMORY_MANAGER.try_lock() {
+        Some(mut g) => {
+            if let Some(sys) = g.as_mut() {
+                if cr3 != 0 { free_address_space_root_locked(sys, cr3); }
+                if stack_top != 0 { free_kernel_stack_locked(sys, stack_top); }
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// A task that never ran (fork failed after `Process::new`): free its root and stack at once.
+/// Called from a syscall, where blocking on the lock is fine.
+pub fn free_dead_task_now(cr3: u64, stack_top: u64) {
+    if let Some(sys) = MEMORY_MANAGER.lock().as_mut() {
+        free_address_space_root_locked(sys, cr3);
+        free_kernel_stack_locked(sys, stack_top);
+    }
+}
+
+/// Selftest P02 only (syscall 555, mode 1): an exclusive free, so the double free can be injected.
+pub fn deallocate_frame_for_selftest(frame: PhysFrame) {
+    if let Some(sys) = MEMORY_MANAGER.lock().as_mut() { sys.frame_allocator.deallocate_frame(frame); }
+}
+
 pub fn allocate_contiguous(num_frames: usize, alignment: u64, below_4gb: bool) -> Option<PhysFrame> {
     let mut lock = MEMORY_MANAGER.lock();
     lock.as_mut().and_then(|sys| sys.frame_allocator.allocate_contiguous_frames(num_frames, alignment, below_4gb))
@@ -629,12 +842,40 @@ pub fn clone_kernel_page_table(new_pml4_phys: PhysAddr) {
     }
 }
 
+/// PTE bits this file gives meaning to.
+const PTE_PRESENT: u64 = 1 << 0;
+const PTE_WRITABLE: u64 = 1 << 1;
+const PTE_USER: u64 = 1 << 2;
+const PTE_PCD: u64 = 1 << 4;      // cache-disable: MMIO
+const PTE_HUGE: u64 = 1 << 7;     // PS, on a PDPT or PD entry
+const PTE_SHARED: u64 = 1 << 9;   // SHM / framebuffer: owned elsewhere, never freed by unmap or exit
+const PTE_COW: u64 = 1 << 10;     // copy-on-write: a WRITABLE page whose private copy is deferred
+const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Is this user leaf a frame this address space holds a REFERENCE to (refcounted RAM)? MMIO and
+/// SHM/framebuffer mappings are not: their owner releases them.
+#[inline]
+fn is_counted_user_leaf(e: u64) -> bool {
+    e & PTE_PRESENT != 0 && e & PTE_USER != 0 && e & (PTE_PCD | PTE_SHARED) == 0
+}
+
+/// Fork's address-space copy: the child gets its own page tables for every USER subtree, and each
+/// counted user frame is shared with it (refcount + 1). Writable frames become copy-on-write in
+/// BOTH address spaces; read-only ones stay read-only and are simply shared. (Before M2-T3 they
+/// were marked CoW too, so a write to read-only text after a fork silently succeeded.)
+///
+/// ★★ Kernel-only subtrees (an entry WITHOUT the USER bit, at any level) are SHARED, not copied.
+/// User code cannot reach anything below such an entry (x86 requires USER at every level), so the
+/// child needs no private copy. Before M2-T3 this walk deep-copied them: the lower half holds the
+/// kernel image, the physical-memory map and the heap, and every fork allocated about 1,100 page
+/// tables for them that exit never freed (it cannot free a table that still holds kernel entries).
+/// Measured by M01: 1,164 frames (4.5 MiB) leaked per fork, enough to exhaust a 2 GiB machine in
+/// about 430 forks.
 pub fn clone_user_address_space(parent_cr3: PhysAddr, child_cr3: PhysAddr) -> Result<(), &'static str> {
     unsafe {
         let mut lock = crate::memory::MEMORY_MANAGER.lock();
         let system = lock.as_mut().ok_or("Memory System not initialized")?;
         let offset = PHYS_MEM_OFFSET;
-        let phys_mask = 0x000FFFFF_FFFFF000;
         let flags_mask = 0xFFF;
 
         let parent_pml4 = (parent_cr3.as_u64() + offset) as *const u64;
@@ -642,61 +883,71 @@ pub fn clone_user_address_space(parent_cr3: PhysAddr, child_cr3: PhysAddr) -> Re
 
         for i4 in 0..256 {
             let pml4_entry = *parent_pml4.add(i4);
-            if pml4_entry & 1 == 0 { continue; }
+            if pml4_entry & PTE_PRESENT == 0 { continue; }
+            if pml4_entry & PTE_USER == 0 {
+                // Kernel-only: share. (`clone_kernel_page_table` already put the same entry here.)
+                *child_pml4.add(i4) = pml4_entry;
+                continue;
+            }
 
             // A userspace fork() must never be able to panic the whole kernel: on allocation
             // failure, bail out with Err so the caller can return -ENOMEM to the process.
             let new_pml3 = system.frame_allocator.allocate_frame().ok_or("OOM: PML3")?;
+            crate::frame_meta::set_private_table(new_pml3.start_address().as_u64());
             let child_pml3_ptr = (new_pml3.start_address().as_u64() + offset) as *mut u64;
             core::ptr::write_bytes(child_pml3_ptr as *mut u8, 0, 4096);
             *child_pml4.add(i4) = new_pml3.start_address().as_u64() | (pml4_entry & flags_mask);
 
-            let parent_pml3_ptr = ((pml4_entry & phys_mask) + offset) as *const u64;
+            let parent_pml3_ptr = ((pml4_entry & PHYS_MASK) + offset) as *const u64;
             for i3 in 0..512 {
                 let pml3_entry = *parent_pml3_ptr.add(i3);
-                if pml3_entry & 1 == 0 { continue; }
+                if pml3_entry & PTE_PRESENT == 0 { continue; }
+                if pml3_entry & PTE_USER == 0 || pml3_entry & PTE_HUGE != 0 {
+                    *child_pml3_ptr.add(i3) = pml3_entry; // kernel-only, or a 1 GiB page: share
+                    continue;
+                }
 
                 let new_pml2 = system.frame_allocator.allocate_frame().ok_or("OOM: PML2")?;
+                crate::frame_meta::set_private_table(new_pml2.start_address().as_u64());
                 let child_pml2_ptr = (new_pml2.start_address().as_u64() + offset) as *mut u64;
                 core::ptr::write_bytes(child_pml2_ptr as *mut u8, 0, 4096);
                 *child_pml3_ptr.add(i3) = new_pml2.start_address().as_u64() | (pml3_entry & flags_mask);
 
-                let parent_pml2_ptr = ((pml3_entry & phys_mask) + offset) as *const u64;
+                let parent_pml2_ptr = ((pml3_entry & PHYS_MASK) + offset) as *const u64;
                 for i2 in 0..512 {
                     let pml2_entry = *parent_pml2_ptr.add(i2);
-                    if pml2_entry & 1 == 0 { continue; }
-
-                    if pml2_entry & (1 << 7) != 0 {
-                        *child_pml2_ptr.add(i2) = pml2_entry;
+                    if pml2_entry & PTE_PRESENT == 0 { continue; }
+                    if pml2_entry & PTE_USER == 0 || pml2_entry & PTE_HUGE != 0 {
+                        *child_pml2_ptr.add(i2) = pml2_entry; // kernel-only, or a 2 MiB page: share
                         continue;
                     }
 
                     let new_pt = system.frame_allocator.allocate_frame().ok_or("OOM: PT")?;
+                    crate::frame_meta::set_private_table(new_pt.start_address().as_u64());
                     let child_pt_ptr = (new_pt.start_address().as_u64() + offset) as *mut u64;
                     core::ptr::write_bytes(child_pt_ptr as *mut u8, 0, 4096);
                     *child_pml2_ptr.add(i2) = new_pt.start_address().as_u64() | (pml2_entry & flags_mask);
 
-                    let parent_pt_ptr = ((pml2_entry & phys_mask) + offset) as *const u64;
+                    let parent_pt_ptr = ((pml2_entry & PHYS_MASK) + offset) as *mut u64;
                     for i1 in 0..512 {
                         let pt_entry = *parent_pt_ptr.add(i1);
-                        if pt_entry & 1 == 0 { continue; }
+                        if pt_entry & PTE_PRESENT == 0 { continue; }
 
-                        // 🚨 COPY-ON-WRITE IMPLEMENTATION
-                        // If it is User Memory (0x4), AND it is NOT MMIO (0x10), AND NOT Shared (0x200)
-                        if (pt_entry & 0x4) != 0 && (pt_entry & 0x10) == 0 && (pt_entry & 0x200) == 0 {
-                            
-                            // 1. Strip the Writable flag (Bit 1), Add the CoW flag (Bit 10 = 0x400)
-                            let cow_entry = (pt_entry & !(1 << 1)) | 0x400;
-                            
-                            // 2. Update Child to point to the SAME frame, but Read-Only (CoW)
-                            *child_pt_ptr.add(i1) = cow_entry;
-                            
-                            // 3. Update the Parent's original table so it traps on write too!
-                            let mut_parent_pt = parent_pt_ptr as *mut u64;
-                            *mut_parent_pt.add(i1) = cow_entry;
-                            
+                        if is_counted_user_leaf(pt_entry) {
+                            // One more mapping of this frame: the child's.
+                            crate::frame_meta::inc(pt_entry & PHYS_MASK);
+                            let shared = if pt_entry & (PTE_WRITABLE | PTE_COW) != 0 {
+                                // Writable (or already CoW from an earlier fork): copy-on-write in
+                                // BOTH address spaces. The first write in either takes the fault.
+                                (pt_entry & !PTE_WRITABLE) | PTE_COW
+                            } else {
+                                pt_entry // read-only: stays read-only, just shared
+                            };
+                            *child_pt_ptr.add(i1) = shared;
+                            *parent_pt_ptr.add(i1) = shared;
                         } else {
-                            // It is Shared MMIO/Framebuffer! Keep it fully writable for both.
+                            // MMIO, SHM/framebuffer, or a kernel page in a user table: the same
+                            // mapping in both, no reference taken.
                             *child_pt_ptr.add(i1) = pt_entry;
                         }
                     }
@@ -707,6 +958,116 @@ pub fn clone_user_address_space(parent_cr3: PhysAddr, child_cr3: PhysAddr) -> Re
     Ok(())
 }
 
+/// What `resolve_write_fault` did with a write-protection fault.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteFault {
+    /// Not a CoW page, and not stale: a genuine protection violation for the caller to report.
+    NotHandled,
+    /// The page was already writable: another core resolved it and this core's TLB was stale.
+    Spurious,
+    /// CoW, and this address space was the last sharer: made writable in place, no copy.
+    Reused,
+    /// CoW and still shared: copied into a fresh frame.
+    Copied,
+}
+
+/// Are the PML4, PDPT and PD entries above `vaddr` all WRITABLE, and (for a user-mode access) all
+/// USER? The leaf is checked by the caller. A write fault on a writable leaf under a read-only or
+/// supervisor parent is a real violation, and calling it spurious would retry it forever.
+unsafe fn upper_levels_writable(cr3: u64, vaddr: u64, user: bool) -> bool {
+    let offset = PHYS_MEM_OFFSET;
+    let mut table = (cr3 + offset) as *const u64;
+    for level in (1..=3).rev() {
+        let e = *table.add(((vaddr >> (12 + 9 * level)) & 0x1FF) as usize);
+        if e & PTE_PRESENT == 0 || e & PTE_WRITABLE == 0 || (level <= 2 && e & PTE_HUGE != 0) { return false; }
+        if user && e & PTE_USER == 0 { return false; }
+        table = ((e & PHYS_MASK) + offset) as *const u64;
+    }
+    true
+}
+
+/// Resolve a write-protection page fault at `vaddr` in address space `cr3`, if it is copy-on-write.
+/// Called from the page-fault handler, for user and kernel (copy_to_user) faults alike.
+///
+/// M2-T3: the refcount decides. At 1 this address space is the frame's only user, so the page is
+/// made writable in place: no copy, no allocation. Above 1 it is copied and one reference dropped.
+/// Before refcounts every CoW fault copied and the original frame was never freed.
+///
+/// All of it happens under `MEMORY_MANAGER`, which also serialises fork and the allocator, so the
+/// count cannot change between reading it and acting on it. The shootdown, and the free of a frame
+/// whose count reached 0, happen after the lock is dropped.
+///
+/// `user`: the fault came from ring 3. Then only USER pages qualify: a user write to a writable
+/// KERNEL page is also a protection fault, and must be reported, not retried.
+pub fn resolve_write_fault(cr3: u64, vaddr: u64, user: bool) -> WriteFault {
+    use core::sync::atomic::Ordering::Relaxed;
+    let page = vaddr & !0xFFF;
+    let mut free_after: Option<u64> = None;
+    let outcome = {
+        let mut lock = lock_mm_watchdog(MM_SITE_ALLOC_FRAME);
+        let system = match lock.as_mut() { Some(s) => s, None => return WriteFault::NotHandled };
+        let pte = match unsafe { pte_for(cr3, page) } { Some(p) => p, None => return WriteFault::NotHandled };
+        let e = unsafe { *pte };
+        if user && e & PTE_USER == 0 { return WriteFault::NotHandled; }
+
+        if e & PTE_COW == 0 {
+            // Already writable: a sibling thread on another core resolved this page between our
+            // TLB fill and our write (or before the shootdown reached us). Drop the stale entry
+            // and retry the instruction.
+            if e & PTE_WRITABLE != 0 && unsafe { upper_levels_writable(cr3, page, user) } {
+                unsafe { core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags)); }
+                crate::frame_meta::SPURIOUS_WRITE_FAULTS.fetch_add(1, Relaxed);
+                return WriteFault::Spurious;
+            }
+            return WriteFault::NotHandled;
+        }
+
+        let old = e & PHYS_MASK;
+        if crate::frame_meta::count(old) == Some(1) {
+            unsafe {
+                *pte = (e & !PTE_COW) | PTE_WRITABLE;
+                core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags));
+            }
+            crate::frame_meta::COW_REUSED.fetch_add(1, Relaxed);
+            WriteFault::Reused
+        } else {
+            let new = match system.frame_allocator.allocate_frame() {
+                Some(f) => f.start_address().as_u64(),
+                None => return WriteFault::NotHandled, // out of memory: the caller kills the process
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping((old + PHYS_MEM_OFFSET) as *const u8, (new + PHYS_MEM_OFFSET) as *mut u8, 4096);
+                *pte = (e & !(PHYS_MASK | PTE_COW)) | new | PTE_WRITABLE;
+                core::arch::asm!("invlpg [{}]", in(reg) page, options(nostack, preserves_flags));
+            }
+            // This address space no longer maps `old`. (Under the lock the count was >= 2, so it
+            // cannot reach 0 here today; handled anyway, and freed only after the shootdown.)
+            if crate::frame_meta::dec(old) == Some(0) { free_after = Some(old); }
+            crate::frame_meta::COW_COPIED.fetch_add(1, Relaxed);
+            WriteFault::Copied
+        }
+    };
+
+    if outcome == WriteFault::Copied {
+        // M2-T2: a sibling thread's stale entry still maps the OLD frame read-only, so it would keep
+        // reading data this core no longer writes. (Reused needs none: a stale read-only entry
+        // maps the same frame, and a write through it takes a spurious fault, handled above.)
+        let acked = crate::tlb::shootdown(cr3, page, 1);
+        if let (Some(p), true) = (free_after, acked) {
+            if let Some(sys) = MEMORY_MANAGER.lock().as_mut() {
+                sys.frame_allocator.push_free(PhysFrame::containing_address(PhysAddr::new(p)));
+            }
+        }
+    }
+    outcome
+}
+
+/// Release every user mapping in `cr3_phys` (exit, execve, a failed fork), freeing the page tables
+/// that become empty. The address space stays usable: kernel mappings are untouched.
+///
+/// M2-T3: every counted user frame (owned OR copy-on-write) drops one reference and is freed when
+/// it was the last; before, CoW frames were skipped outright and leaked. Kernel-only subtrees (no
+/// USER bit) are never entered: fork shares them, so they are not this address space's to free.
 pub fn clear_user_address_space(cr3_phys: PhysAddr) {
     // `MEMORY_MANAGER` is a bare spin lock and this walks four levels of page tables while
     // holding it, inside a syscall (so IF is clear). If it ever deadlocks or faults mid-walk
@@ -717,87 +1078,72 @@ pub fn clear_user_address_space(cr3_phys: PhysAddr) {
         let system = lock.as_mut().expect("Memory System not initialized");
         let offset = PHYS_MEM_OFFSET;
         let pml4 = (cr3_phys.as_u64() + offset) as *mut u64;
-        let phys_mask = 0x000FFFFF_FFFFF000;
+        let table = |phys: u64| PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(phys));
 
         for i4 in 0..256 {
             let pml4_entry = *pml4.add(i4);
-            if pml4_entry & 1 == 0 { continue; }
+            if pml4_entry & PTE_PRESENT == 0 || pml4_entry & PTE_USER == 0 { continue; }
 
-            let pml3_phys = pml4_entry & phys_mask;
+            let pml3_phys = pml4_entry & PHYS_MASK;
             let pml3 = (pml3_phys + offset) as *mut u64;
             let mut pml3_empty = true;
 
             for i3 in 0..512 {
                 let pml3_entry = *pml3.add(i3);
-                if pml3_entry & 1 == 0 { continue; }
+                if pml3_entry & PTE_PRESENT == 0 { continue; }
+                if pml3_entry & PTE_USER == 0 || pml3_entry & PTE_HUGE != 0 { pml3_empty = false; continue; }
 
-                let pml2_phys = pml3_entry & phys_mask;
+                let pml2_phys = pml3_entry & PHYS_MASK;
                 let pml2 = (pml2_phys + offset) as *mut u64;
                 let mut pml2_empty = true;
 
                 for i2 in 0..512 {
                     let pml2_entry = *pml2.add(i2);
-                    if pml2_entry & 1 == 0 { continue; }
-                    
-                    if pml2_entry & (1 << 7) != 0 {
-                        if pml2_entry & 0x4 != 0 { 
-                            *pml2.add(i2) = 0; 
-                        } else {
-                            pml2_empty = false; 
-                        }
-                        continue; 
+                    if pml2_entry & PTE_PRESENT == 0 { continue; }
+                    if pml2_entry & PTE_USER == 0 { pml2_empty = false; continue; }
+                    if pml2_entry & PTE_HUGE != 0 {
+                        // A user 2 MiB page: drop the mapping. (Nothing allocates these today.)
+                        *pml2.add(i2) = 0;
+                        continue;
                     }
-                    
-                    let pt_phys = pml2_entry & phys_mask;
+
+                    let pt_phys = pml2_entry & PHYS_MASK;
                     let pt = (pt_phys + offset) as *mut u64;
                     let mut pt_empty = true;
 
                     for i1 in 0..512 {
                         let pt_entry = *pt.add(i1);
-                        if pt_entry & 1 == 0 { continue; }
-                        
-                        if (pt_entry & 0x4) != 0 {
-                            // 🚨 THE CoW LEAK FIX 🚨
-                            // Do NOT free MMIO (0x10), Shared Memory (0x200), OR CoW Pages (0x400)!
-                            // If it has the CoW bit, the Parent is still relying on this physical RAM!
-                            if (pt_entry & 0x10) == 0 && (pt_entry & 0x200) == 0 && (pt_entry & 0x400) == 0 {
-                                let page_phys = pt_entry & phys_mask;
-                                use x86_64::structures::paging::PhysFrame;
-                                system.frame_allocator.deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(page_phys)));
-                            }
-                            
-                            // Safely detach this process's pointer to the memory
-                            *pt.add(i1) = 0; 
-                        } else {
-                            pt_empty = false; 
+                        if pt_entry & PTE_PRESENT == 0 { continue; }
+                        if pt_entry & PTE_USER == 0 { pt_empty = false; continue; }
+                        if is_counted_user_leaf(pt_entry) {
+                            system.frame_allocator.release_frame(table(pt_entry & PHYS_MASK), pt_entry & PTE_COW != 0);
                         }
+                        // MMIO and SHM/framebuffer frames are released by their owners.
+                        *pt.add(i1) = 0;
                     }
-                    
+
                     if pt_empty {
-                        use x86_64::structures::paging::PhysFrame;
-                        system.frame_allocator.deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(pt_phys)));
+                        system.frame_allocator.deallocate_frame(table(pt_phys));
                         *pml2.add(i2) = 0;
                     } else {
                         pml2_empty = false;
                     }
                 }
-                
+
                 if pml2_empty {
-                    use x86_64::structures::paging::PhysFrame;
-                    system.frame_allocator.deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(pml2_phys)));
+                    system.frame_allocator.deallocate_frame(table(pml2_phys));
                     *pml3.add(i3) = 0;
                 } else {
                     pml3_empty = false;
                 }
             }
-            
+
             if pml3_empty {
-                use x86_64::structures::paging::PhysFrame;
-                system.frame_allocator.deallocate_frame(PhysFrame::containing_address(x86_64::PhysAddr::new(pml3_phys)));
+                system.frame_allocator.deallocate_frame(table(pml3_phys));
                 *pml4.add(i4) = 0;
             }
         }
-        
+
         let active_cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
         core::arch::asm!("mov cr3, {}", in(reg) active_cr3);
     }
@@ -829,7 +1175,7 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     // Before this, each frame was freed BEFORE its PTE was cleared and on this core alone. A
     // sibling thread on another core wrote into the freed frame and corrupted the allocator's
     // in-frame free list (M1-T6 case B14).
-    let mut to_free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut to_free: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
     {
         let lock = MEMORY_MANAGER.lock();
         if lock.is_none() { return 0; }
@@ -841,10 +1187,11 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
             if entry & 1 == 0 { continue; }        // not present
             if entry & 0x4 == 0 { continue; }      // not USER — not ours to unmap
 
-            // Frames with these bits are not ours to free: 0x10 (PCD, i.e. MMIO), 0x200 (shared or
-            // special), 0x400 (CoW: still shared; per-frame refcounts arrive in M2-T3).
-            if (entry & 0x10) == 0 && (entry & 0x200) == 0 && (entry & 0x400) == 0 {
-                to_free.push(entry & 0x000FFFFF_FFFFF000);
+            // MMIO (0x10) and SHM/framebuffer (0x200) frames are not ours to release. Everything
+            // else holds one reference, CoW included (M2-T3): released below, and freed only if it
+            // was the last.
+            if is_counted_user_leaf(entry) {
+                to_free.push((entry & PHYS_MASK, entry & PTE_COW != 0));
             }
             unsafe {
                 *pte = 0;
@@ -858,8 +1205,8 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     if acked && !to_free.is_empty() {
         let mut lock = MEMORY_MANAGER.lock();
         if let Some(system) = lock.as_mut() {
-            for phys in to_free {
-                system.frame_allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys)));
+            for (phys, was_cow) in to_free {
+                system.frame_allocator.release_frame(PhysFrame::containing_address(PhysAddr::new(phys)), was_cow);
             }
         }
     }
