@@ -12,8 +12,8 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | | |
 |---|---|
 | Milestone | **M2: SMP and memory correctness** (in progress; M1 COMPLETE 2026-11-30) |
-| Current task | **M2-T3** (per-frame refcounts, CoW correctness, double-free detection, dead-task reclamation): verified in QEMU (full suite 22/22, M01 PASS 5/5, musl OK); PR and CI pending; a laptop boot follows before merge |
-| State | On `master` (`b653fba`): all of M1, plus M2-T2 (PR #19, TLB shootdown) and the shell z-order / Files fix (PR #20), both hardware-verified 2026-12-01 (`docs/hardware/TEST_LOG.md`, session 3) |
+| Current task | None in progress. **M2-T3 closed** 2026-12-01 (PR #22, hardware-verified) |
+| State | On `master` (`1a98ebe`): all of M1, plus M2-T2 (PR #19), the shell z-order / Files fix (PR #20) and M2-T3 (PR #22), each hardware-verified (`docs/hardware/TEST_LOG.md`, sessions 3 and 4) |
 | Next eligible task | M2-T4 (`MEMORY_MANAGER` behind an IRQ-masking lock) or M2-T6 (NX/W^X), after the user approves |
 
 ## Tasks
@@ -31,7 +31,7 @@ Evidence tags follow [ENGINEERING_STANDARDS](ENGINEERING_STANDARDS.md):
 | M1-T6 User-access layer | ✅ closed: PR #16. The user accepted the B14 deferral to M2 (2026-11-30) | B14 blocked by M2 (no TLB shootdown; OPEN security issue) |
 | M1-T7 Validating ELF / execve | ✅ closed: PR #17 merged (`2b89668`) | B11/B12 PASS; 30/30 binaries parse; 36 host tests |
 | M2-T2 Cross-core TLB shootdown | ✅ closed: PR #19 merged, hardware-verified 2026-12-01 | B14, M02, M03 PASS |
-| M2-T3 Frame refcounts / CoW / double free / reclamation | 🔄 verified in QEMU; PR pending | M01 (was 1,164 frames leaked per fork), M04, P02 PASS. Also fixed a lost-wakeup race in 7 blocking syscalls (REGRESSION_LOG) |
+| M2-T3 Frame refcounts / CoW / double free / reclamation | ✅ closed: PR #22 merged (`1a98ebe`), hardware-verified 2026-12-01 | M01 (was 1,164 frames leaked per fork), M04, P02 PASS; KVM M01/M04 PASS. Also fixed a lost-wakeup race in 7 blocking syscalls (REGRESSION_LOG) |
 | M2 (rest), M3–M6 | ⛔ blocked | Ordering in DEPENDENCY_GRAPH §2 |
 | Quick items Q-1..Q-5 | ⏸ pending | Isolated changes, not started |
 
