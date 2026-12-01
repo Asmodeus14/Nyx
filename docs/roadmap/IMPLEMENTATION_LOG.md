@@ -4,6 +4,35 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-12-01: M2-T3 per-frame refcounts, CoW correctness, double-free detection, dead-task reclamation
+
+**Before [M].** New case M01 on `master` `b653fba` (TCG, 2 GiB): **1,164 frames leaked per fork**, deterministic. A temporary counter in the fork walk attributed about 1,100 of them to KERNEL page tables (lower-half slots 0–6) that `clone_user_address_space` deep-copied and exit could never free. Without an early abort, about 430 forks exhausted the guest and the kernel panicked after fork's OOM path. M04 passed (CoW frames were simply never freed).
+
+**Kernel changes.**
+- **New `frame_meta.rs`:** one `AtomicU32` per PFN (count in bits 0–30; bit 31 marks a page table fork allocated). The table is carved from the end of the largest usable region before the first allocation: 2 MiB for the 2 GiB guest. With no room it logs and runs refcount-free with the old rules.
+- **Allocator:** allocation sets the count to 1. `deallocate_frame` is for exclusive frames: a count of 0 panics `[MM] double free of frame …`, and a count above 1 is reported and leaked. `release_frame` drops one reference and frees at 0.
+- **Fork:** kernel-only subtrees (no USER bit, at any level) are shared, not copied. Counted user frames get +1. Writable ones become CoW in both address spaces; read-only ones stay read-only.
+- **`resolve_write_fault`** replaces the inline CoW handler. Everything happens under `MEMORY_MANAGER`. At count 1 the page is made writable in place; otherwise it is copied and one reference dropped. A write through a stale read-only TLB entry is recognised as spurious.
+- **Exit, munmap:** release every counted user frame, CoW included. Exit never enters kernel-only subtrees.
+- **mprotect:** never grants WRITABLE on a shared frame (it sets CoW instead). Removing write also clears CoW.
+- **Reclamation:** `Scheduler::reclaim_dead` frees, for every `Empty` task that is NOT current on its core, its kernel stack and (for a forked process, once no other live task uses that `cr3`) its private page tables and PML4. It runs under one `try_lock`, so it never blocks at interrupt level. `alloc_slot` reuses a slot only after that.
+- **Lost wakeup:** 7 self-blocking paths now write the deadline and reason before `Blocked`, behind a compiler fence (see REGRESSION_LOG).
+- **Syscall 555, arg2 = 1:** injected double free, for case P02.
+
+**Tests [M]** (TCG `-smp 4`, final tree).
+
+| Check | Result |
+|---|---|
+| Smoke | 9/9 markers |
+| M01 | **PASS 5/5**: 0 frames per single round; 10 frames over 1,000 rounds (limit ±64) |
+| Full suite | **22/22**, 0 mismatches (M04 and P02 included) |
+| musl | smoke 10/10, eventloop 13/13 |
+| `[MM] BUG` / reclaim warnings | none in any log |
+
+**Found along the way, and fixed in the same PR:** the 0.35-frame-per-round drift (a slot recycled between freeing the stack and freeing the root; both now go under one lock) and the M01 hang (the lost-wakeup race).
+
+---
+
 ## 2026-11-30: M2-T2 cross-core TLB shootdown (first M2 task; approved order T2-first)
 
 **Kernel changes.**
