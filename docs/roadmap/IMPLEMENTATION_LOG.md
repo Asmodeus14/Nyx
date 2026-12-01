@@ -4,6 +4,40 @@ Each entry records one task: what changed, the commands run, and the exact resul
 
 ---
 
+## 2026-11-30: M2-T2 cross-core TLB shootdown (first M2 task; approved order T2-first)
+
+**Kernel changes.**
+- **New `nyx-kernel/src/tlb.rs`:** `shootdown(cr3, start, pages)` with one request in flight, a per-APIC ack bitmask, and **NMI delivery**. A maskable IPI would wait out interrupts-off windows: hardware `sched` showed 714 ms. With an NMI, a waiting sender can never deadlock with another.
+  - Receivers flush only if their current CR3 matches (PCID is off).
+  - A missing ack times out and returns false, and the caller then leaks rather than frees. There is no panic.
+- **Hooks:**
+  - The NMI handler services requests.
+  - `init_syscalls` marks the core online.
+  - `unmap_user_pages` has 3 phases: clear PTEs under the lock, shoot down without it, then free only after acks. Before, each frame was freed before its PTE was cleared.
+  - `protect_user_range`, the fork CoW marking (a full shootdown of the parent), and the pf_handler CoW resolve.
+- **Toggle:** `tlb::TLB_SHOOTDOWN`.
+
+**Tests [M], TCG `-smp 4`.**
+
+| Case | `TLB_SHOOTDOWN = false` | `TLB_SHOOTDOWN = true` |
+|---|---|---|
+| M02 (fork isolation) | FAIL: 49,999,995 post-fork changes seen by the child | **PASS 3/3** |
+| M03 (mprotect) | FAIL: 49,999,995 writes after mprotect returned | **PASS 3/3** (the writer faults) |
+| B14 (munmap race) | passed once (timing-dependent) | **PASS 13/13**, about 490 of 500 reads EFAULT per run |
+
+The OFF runs prove M02/M03 detect the bug.
+
+**Suites.**
+- Full suite: 19 cases, all PASS. The only mismatch was B14's expected XPASS, and it was then removed from the xfail list, which is now **empty**.
+- Smoke 9/9; musl smoke 10/10, eventloop 13/13.
+- No `[TLB] … TIMEOUT` in any run.
+
+**Closes** the OPEN security issue from M1-T6 (REGRESSION_LOG).
+
+**Not covered (by design).** `clear_user_address_space` on execve or exit while sibling threads live on other cores (shared-cr3 teardown is M5). Frame refcounts (T3): CoW-shared frames are still never freed by munmap.
+
+---
+
 ## 2026-11-30: M1-T7 validating ELF parser; parse before teardown (PR #17)
 
 **Commits.**

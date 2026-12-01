@@ -561,6 +561,9 @@ pub unsafe fn protect_user_range(
         *pte = e;
         core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
     }
+    // M2-T2: the other cores too. Otherwise a sibling thread keeps WRITING through a stale entry
+    // to a page mprotect just made read-only (or executes one just made NX).
+    crate::tlb::shootdown(cr3, start, num_pages as u64);
     Ok(())
 }
 
@@ -818,33 +821,50 @@ pub fn clear_user_address_space(cr3_phys: PhysAddr) {
 pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     let mut freed = 0usize;
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    // M2-T2: three phases, so that no frame is returned to the allocator while ANY core may still
+    // reach it through a stale TLB entry:
+    //   1. under MEMORY_MANAGER, clear the PTEs, flush locally, and COLLECT the frames to free;
+    //   2. with the lock DROPPED, shoot down the other cores' entries;
+    //   3. free the frames only if every core acked.
+    // Before this, each frame was freed BEFORE its PTE was cleared and on this core alone. A
+    // sibling thread on another core wrote into the freed frame and corrupted the allocator's
+    // in-frame free list (M1-T6 case B14).
+    let mut to_free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    {
+        let lock = MEMORY_MANAGER.lock();
+        if lock.is_none() { return 0; }
+        for i in 0..num_pages {
+            let vaddr = start_vaddr + (i as u64) * 4096;
+            let pte = match unsafe { pte_for(cr3, vaddr) } { Some(p) => p, None => continue };
+            let entry = unsafe { *pte };
 
-    let mut lock = MEMORY_MANAGER.lock();
-    let system = match lock.as_mut() { Some(s) => s, None => return 0 };
+            if entry & 1 == 0 { continue; }        // not present
+            if entry & 0x4 == 0 { continue; }      // not USER — not ours to unmap
 
-    for i in 0..num_pages {
-        let vaddr = start_vaddr + (i as u64) * 4096;
-        let pte = match unsafe { pte_for(cr3, vaddr) } { Some(p) => p, None => continue };
-        let entry = unsafe { *pte };
-
-        if entry & 1 == 0 { continue; }        // not present
-        if entry & 0x4 == 0 { continue; }      // not USER — not ours to unmap
-
-        if (entry & 0x10) == 0 && (entry & 0x200) == 0 && (entry & 0x400) == 0 {
-            let phys = entry & 0x000FFFFF_FFFFF000;
-            system.frame_allocator.deallocate_frame(
-                PhysFrame::containing_address(PhysAddr::new(phys)));
+            // Frames with these bits are not ours to free: 0x10 (PCD, i.e. MMIO), 0x200 (shared or
+            // special), 0x400 (CoW: still shared; per-frame refcounts arrive in M2-T3).
+            if (entry & 0x10) == 0 && (entry & 0x200) == 0 && (entry & 0x400) == 0 {
+                to_free.push(entry & 0x000FFFFF_FFFFF000);
+            }
+            unsafe {
+                *pte = 0;
+                core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
+            }
+            freed += 1;
         }
-
-        unsafe {
-            *pte = 0;
-            // Per-page invlpg rather than a CR3 reload: munmap is called constantly by any
-            // allocator returning memory, and flushing the entire TLB on each one would undo
-            // far more than it costs.
-            core::arch::asm!("invlpg [{}]", in(reg) vaddr, options(nostack));
-        }
-        freed += 1;
     }
+    if freed == 0 { return 0; }
+    let acked = crate::tlb::shootdown(cr3, start_vaddr, num_pages as u64);
+    if acked && !to_free.is_empty() {
+        let mut lock = MEMORY_MANAGER.lock();
+        if let Some(system) = lock.as_mut() {
+            for phys in to_free {
+                system.frame_allocator.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys)));
+            }
+        }
+    }
+    // If !acked, the frames are deliberately LEAKED: a stale entry may still reach them, and a
+    // leak is harmless where a reuse is memory corruption.
     freed
 }
 

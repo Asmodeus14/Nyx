@@ -347,6 +347,70 @@ fn b14() -> ! {
     child_report("B14", "read() vs concurrent munmap", other, other == 0);
 }
 
+// --- M02 / M03 (M2-T2): cross-core TLB coherence after fork and after mprotect ---------------------
+
+#[repr(C, align(4096))]
+struct Page([u8; 4096]);
+static mut M_PAGE: Page = Page([0; 4096]);
+static M_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut M_THREAD_STACK: Stack = Stack([0; 16384]);
+
+fn m_counter() -> *mut u64 { unsafe { core::ptr::addr_of_mut!(M_PAGE) as *mut u64 } }
+
+/// Increments the counter in M_PAGE as fast as it can, until M_STOP.
+extern "C" fn m_writer() -> ! {
+    let c = m_counter();
+    while !M_STOP.load(core::sync::atomic::Ordering::Relaxed) {
+        unsafe { c.write_volatile(c.read_volatile().wrapping_add(1)); }
+    }
+    sys_exit(0);
+}
+
+fn start_writer() -> bool {
+    let top = unsafe { (core::ptr::addr_of_mut!(M_THREAD_STACK) as u64 + 16384) & !0xF };
+    if spawn_thread(m_writer, top) <= 0 { return false; }
+    // Let the writer get going, ideally on another core.
+    let c = m_counter();
+    let start = unsafe { c.read_volatile() };
+    for _ in 0..200_000_000u64 { if unsafe { c.read_volatile() } != start { return true; } core::hint::spin_loop(); }
+    true
+}
+
+/// M02: a parent thread keeps writing while the parent forks. The CHILD must never see a value
+/// change after the fork. If it does, the parent's thread wrote into the frame the child shares,
+/// through a stale writable TLB entry.
+fn m02() -> ! {
+    if !start_writer() { child_report("M02", "clone failed", -1, false); }
+    let pid = sys_fork();
+    if pid == 0 {
+        let c = m_counter();
+        let v0 = unsafe { c.read_volatile() };
+        let mut changed = 0i64;
+        for _ in 0..50_000_000u64 { if unsafe { c.read_volatile() } != v0 { changed += 1; } }
+        Line::new().s("[SELFTEST] child M02 child-side reads that changed after fork: ").i(changed).emit();
+        sys_exit(if changed == 0 { CHILD_PASS } else { CHILD_FAIL });
+    }
+    let st = wait_child(pid);
+    M_STOP.store(true, core::sync::atomic::Ordering::Relaxed);
+    child_report("M02", "fork isolation (child status)", st.unwrap_or(-1), st == Some(CHILD_PASS));
+}
+
+/// M03: a thread keeps writing while main makes the page read-only. Once mprotect returns, the
+/// value must not change again. The writer must fault instead. (A fault currently tears down the
+/// whole shared address space, an M5 issue, so this process may simply die: that is acceptable,
+/// and the judge accepts "killed".)
+fn m03() -> ! {
+    if !start_writer() { child_report("M03", "clone failed", -1, false); }
+    let page = unsafe { core::ptr::addr_of_mut!(M_PAGE) as u64 };
+    let r = raw(SYS_MPROTECT, page, 4096, 1 /* PROT_READ */, 0, 0, 0);
+    let c = m_counter();
+    let v1 = unsafe { c.read_volatile() };
+    let mut changed = 0i64;
+    for _ in 0..50_000_000u64 { if unsafe { c.read_volatile() } != v1 { changed += 1; } }
+    Line::new().s("[SELFTEST] child M03 mprotect ret=").i(r).s(", reads that changed AFTER it returned: ").i(changed).emit();
+    child_report("M03", "mprotect read-only takes effect on every core", changed, r == 0 && changed == 0);
+}
+
 /// L01 (M1-T6 AC4 equivalent): list /mnt/nvme/apps through 510/511, the syscalls Files and
 /// ImageViewer use, and find known bundles in it.
 fn l01() -> (bool, i64) {
@@ -444,6 +508,14 @@ pub extern "C" fn _start() -> ! {
         // guest only proves the boot reached ring 3.
         "B13" => { d.s("canary only"); true }
         "B14" => judge_return(in_child(b14), &mut d),
+        "M02" => judge_return(in_child(m02), &mut d),
+        // M03: PASS if the writer stopped (CHILD_PASS) OR the process was killed by the writer's
+        // fault (status 0). A stale write after mprotect is CHILD_FAIL.
+        "M03" => match in_child(m03) {
+            Some(CHILD_PASS) => { d.s("no write after mprotect returned"); true }
+            Some(0) => { d.s("writer faulted; the whole process was killed (shared-cr3 teardown, M5)"); true }
+            st => judge_return(st, &mut d),
+        },
         "L01" => {
             let (ok, n) = l01();
             d.s("listed /mnt/nvme/apps via 510/511: ").i(n).s(" entries");

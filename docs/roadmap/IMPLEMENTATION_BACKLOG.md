@@ -147,18 +147,118 @@ implemented.** Status is "open" unless stated otherwise.
 
 ---
 
-## Milestone M2 — SMP and memory correctness (P0/P1). Specified at M1 exit.
+## Milestone M2 — SMP and memory correctness (P0/P1)
 
-| ID | Task | Closes | Depends | Cx |
-|---|---|---|---|---|
-| M2-T1 | Remote task mutation only via a per-core inbox drained by the owner, or an IRQ-safe per-core lock. Remove `&mut PER_CPU` from `interrupts.rs:2946, 3489, 3526, 5582` and `scheduler.rs:174, 229` | SEC-09 / ARCH-P1 | M1 | L |
-| M2-T2 | TLB shootdown IPI with an ack mask; used by fork CoW marking, `munmap`, `mprotect` and CoW resolve | ARCH-M3 | M2-T1 | M |
-| M2-T3 | Per-PFN metadata (refcount + flags); CoW decrement and free; double-free detection | ARCH-M2, TD-32 | — | M |
-| M2-T4 | `MEMORY_MANAGER` behind an IRQ-masking lock; written lock order (`docs/KERNEL.md`) | ARCH-M4/R4 | — | S |
-| M2-T5 | Deferred kernel-stack and page-table reaper | ARCH-M9 | M2-T1 | M |
-| M2-T6 | NX on the kernel heap and MMIO; deny W+X in `mprotect` | ARCH-M5/M6, SEC-15 | — | S |
-| M2-T7 | Convert all remaining syscall arms to uaccess (ratchet → 0); then enable SMAP with `stac`/`clac` in `nyx_copy_user` | SEC-01 (complete), SEC-05 | M1-T6 | L |
-| M2-T8 | Stress tests S01 (cross-core IPC/futex hammer) and M01 (fork/exit frame balance) move from xfail to pass | — | M2-T1..T3 | M |
+*Specified 2026-11-30 at M1 exit, from code at `master` `2b89668`. **Approved by the user on
+2026-11-30, including the T2-first order**, with one standing constraint: **"don't break anything:
+the system should run."** Every M2 change therefore:
+- sits behind a toggle;
+- passes the full suite, smoke boot, musl programs and KVM CI before merging;
+- gets a hardware boot before any risky task is closed.*
+
+**Facts established at M1 exit [M/V]. They supersede the original M2 outline.**
+- **The open security issue (REGRESSION_LOG, B14).** `munmap` flushes only the local TLB (`invlpg`,
+  `memory.rs:844`). A sibling thread on another core keeps a stale entry and writes into the FREED
+  frame, which corrupts the allocator's in-frame free list. TCG `-smp 4` gives PANIC 4/4.
+- **The same hole in `fork` [V].** Fork marks the parent's PTEs CoW, i.e. read-only (`memory.rs:686`),
+  but no other core is told. A parent thread on another core keeps a WRITABLE stale entry, and its
+  writes land in a frame the child shares. That breaks the child's isolation.
+- **Frames have no refcount [V].** CoW resolve copies the page and drops the old mapping; nothing
+  tracks how many sharers remain. Frames are either leaked or, through `unmap_user_pages` on a
+  still-shared page, freed while still mapped.
+- **A per-core inbox already exists [V].** `scheduler::place_task` hands a task to another core
+  through its INBOX, and tasks already run on APs (hardware `sched`: cpu1 ran about 609 ×
+  syscall 536). Remote `&mut PER_CPU` access remains at `interrupts.rs:3235, 3778, 3815, 5865` and
+  `scheduler.rs:174, 229`.
+- **`MEMORY_MANAGER` is a bare `spin::Mutex` (`memory.rs:25`) [V].**
+- **The kernel heap is mapped `PRESENT | WRITABLE` with no NX (`allocator.rs:17`) [V].**
+- **uaccess ratchet:** 102 raw user-pointer uses remain in `interrupts.rs`.
+
+**Proposed order (a CHANGE from the original graph; needs approval).** **T2 first, standalone.**
+- The original graph puts T1 (L-sized scheduler rework) before T2, because both need cross-core
+  signalling with acks.
+- A TLB shootdown needs only a *synchronous* IPI plus an ack bitmap, which is self-contained.
+- Doing it first closes the open security issue weeks earlier. T1 can later reuse or replace the
+  mechanism.
+- New order: **T2 → T3 → T4 → T6 → T1 → T5 → T7 → T8.**
+
+### M2-T2: TLB shootdown with acknowledgement (closes B14 and the fork-isolation hole)
+
+| Field | Specification |
+|---|---|
+| Problem | A page-table change on one core is never propagated. The other cores keep stale translations: after `munmap`, a write into a freed frame (B14); after `fork`'s CoW marking, a write into a shared frame; after `mprotect` RW→RO, a write that should fault |
+| Existing implementation | Local `invlpg` only (`memory.rs:562, 844`; pf_handler CoW resolve). `Cr3::write` reloads on the local core only (`interrupts.rs:2884, 3135`). `apic.rs` already has `send_ipi` and an NMI broadcast (M1-T5) |
+| Proposed solution | <ul><li>`tlb::shootdown(cr3, start, pages)`: if any OTHER core may hold this address space, put the request in a per-sender mailbox, send a dedicated fixed-vector IPI, then **wait until every target has acked**. The wait is bounded; a timeout panics, because continuing would corrupt memory.</li><li>The receiver: if its CR3 matches, `invlpg` each page (or reload CR3 above 32 pages), then set its ack bit.</li><li>**Free only AFTER the ack:** `munmap` frees frames once the shootdown has completed.</li><li>Callers: `unmap_user_pages`, fork CoW marking (parent side), `protect_user_range` (mprotect), CoW resolve, `clear_user_address_space`.</li><li>Toggle: `TLB_SHOOTDOWN`.</li></ul> |
+| Main design risk | **Deadlock between two senders.** Core A waits for B's ack while B, with interrupts off, waits for A's. Rule: while waiting for acks, a sender also services shootdown requests aimed at itself (it polls its own mailbox), and it never waits while holding `MEMORY_MANAGER`. This rule is the central point to review |
+| Alternatives | <ul><li>Lazy TLB with generation counters: cheaper, but much harder to get right; later.</li><li>A CR3 reload on every core for every change: simpler and slower. It is an acceptable first cut behind the toggle if the per-page version proves hard</li></ul> |
+| Testing | <ul><li>**B14 must PASS on `-smp 4`** (TCG 10/10, and on KVM in CI).</li><li>New **M02**: a parent thread on another core writes continuously while the parent forks; the child must never see the post-fork writes.</li><li>New **M03**: a thread keeps writing while a sibling `mprotect`s the page read-only; the writer must be killed after `mprotect` returns.</li><li>Full suite and smoke boot</li></ul> |
+| Acceptance criteria | 1. B14 PASS `-smp 4`, 10/10 TCG runs. 2. M02 and M03 PASS. 3. No `!!PANIC` in the full suite. 4. The B14 REGRESSION_LOG entry is closed with evidence |
+| Complexity / Rollback | M. Toggle off restores local-only flushing. Revert the PR |
+
+### M2-T3: Per-frame metadata: refcount + flags; CoW correctness; double-free detection
+
+| Field | Specification |
+|---|---|
+| Problem | Frames have no owner count. CoW resolve cannot know whether it is the last sharer, so it always copies and never frees (a leak). `munmap` of a still-shared CoW page frees a frame another process still maps (a use-after-free). Nothing detects a double free; the in-frame free list just corrupts |
+| Proposed solution | <ul><li>A `PageMeta { refcount: AtomicU32, flags }` array indexed by PFN, sized from the bootloader memory map at boot.</li><li>Fork: increment for every CoW-shared frame. CoW resolve: if refcount == 1, make it writable with no copy; otherwise copy and decrement. Unmap: decrement, and free only at 0.</li><li>`deallocate_frame` checks that the refcount is 0 and that the frame is not already free (a `FREE` flag), so a **double free panics with the PFN** instead of silently corrupting the list</li></ul> |
+| Testing | **M01** (1,000 × fork → touch 64 pages → exit → wait; frames-used back to baseline ±64) moves to PASS. New **M04**: fork, then the child unmaps a shared page while the parent still reads it; the parent's data must be intact. Host unit tests for the refcount logic if it is factored into a pure module |
+| Acceptance criteria | 1. M01 and M04 PASS. 2. No frame-count drift across the suite (log frames-used at the start and end). 3. An injected double free panics with a clear message (negative test) |
+| Complexity / Rollback | M. Revert |
+
+### M2-T4: `MEMORY_MANAGER` behind an IRQ-masking lock; a written lock order
+
+| Field | Specification |
+|---|---|
+| Problem | A bare spin lock is taken from preemptible contexts AND from the page-fault handler. A timer preemption or a fault while it is held, followed by a re-acquire on the same core, is a silent self-deadlock (ARCH-M4). Detection exists (`lock_mm_watchdog` at 2 of about 16 sites), but nothing prevents it |
+| Proposed solution | Wrap it in an IRQ-safe mutex (mask on acquire, restore on release), as the kernel heap already does. Audit every holder for memory accesses that can fault while held, and move them outside. Document the lock order in `docs/KERNEL.md`: nothing is acquired under `MEMORY_MANAGER`, and a shootdown (T2) is never sent while holding it |
+| Testing | Full suite + S01 (once it exists) + a stress case that faults heavily while another core maps memory |
+| Acceptance criteria | 1. Every acquire goes through the IRQ-safe lock (grep-enforced, like the ratchet). 2. No faulting access while it is held (audit list in the PR). 3. Suite green |
+| Complexity | S–M |
+
+### M2-T6: NX on the kernel heap and MMIO; deny W+X in `mprotect`
+
+| Field | Specification |
+|---|---|
+| Problem | The 64 MiB kernel heap is mapped writable AND executable, so any kernel memory-corruption bug becomes code execution. MMIO mappings are the same. `mprotect` lets user space create W+X pages |
+| Proposed solution | `NO_EXECUTE` on the heap and MMIO maps (EFER.NXE is already on, since user NX works). `mprotect` with both write and execute returns an error, behind a toggle. Kernel text stays RX and data RW+NX: verify the bootloader's mapping and log a W/X census of kernel pages at boot |
+| Testing | A boot census line (`[MM] W+X kernel pages: 0`); new case **W01** (mprotect W+X → error); smoke + full suite; musl tests |
+| Acceptance criteria | 1. Census = 0 W+X kernel pages, in QEMU and on hardware. 2. W01 PASS. 3. Suite green |
+| Complexity | S |
+
+### M2-T1: Per-core ownership of scheduler state (no remote `&mut PER_CPU`)
+
+| Field | Specification |
+|---|---|
+| Problem | Six sites mutate another core's task list or task state directly (`interrupts.rs:3235, 3778, 3815, 5865`; `scheduler.rs:174, 229`), racing the owner core (SEC-09 / ARCH-P1). Some only write one field of a pre-reserved Vec: benign today, but undocumented and unenforced |
+| Proposed solution | Extend the EXISTING inbox. Every remote mutation (wake, kill, reap, set state) becomes a message that the owner core applies at its next schedule point, plus a reschedule IPI. Remote reads use snapshots or atomics. Remove the `&mut PER_CPU` borrows; a ratchet counts them down to 0 |
+| Testing | **S01** (4 processes exchange 10⁵ IPC messages plus futex wakes across cores; it completes with no panic and a heap delta under 1 MiB) moves to PASS; full suite |
+| Acceptance criteria | 1. 0 remote `&mut PER_CPU` sites (ratchet). 2. S01 PASS 10/10 on `-smp 4`. 3. Hardware boot: `sched` shows AP task switches, and the desktop feels smooth (user-judged) |
+| Complexity | L. The largest M2 task |
+
+### M2-T5: Deferred reaper for kernel stacks and page tables
+
+| Field | Specification |
+|---|---|
+| Problem | Exiting tasks leak their kernel stack (the code says so) and some page-table frames, because freeing them while another core might still be switching onto them is unsafe |
+| Proposed solution | The exit path queues the stack and page tables on a reaper list. They are freed only after every core has passed a schedule point since (a per-core epoch counter) |
+| Testing | M01 extended to 10,000 iterations: kernel-stack and page-table frames return to baseline |
+| Acceptance criteria | No growth over 10,000 fork/exit cycles; suite green |
+| Complexity | M. Depends on T1 |
+
+### M2-T7: Convert every remaining raw user access; then enable SMAP
+
+| Field | Specification |
+|---|---|
+| Problem | The ratchet sits at 102 raw user-pointer uses. SMAP cannot be enabled until it reaches 0, because each remaining use would fault |
+| Proposed solution | Convert the arms in reviewable groups (path syscalls, socket arms, GPU and window syscalls), lowering the baseline each time. Then add `stac`/`clac` around `nyx_copy_user` and set CR4.SMAP on every core, behind a toggle |
+| Testing | Ratchet → 0. Full suite, smoke, musl, and a hardware boot (the desktop and apps exercise the GPU and window arms) |
+| Acceptance criteria | 1. Ratchet baseline 0. 2. SMAP on every core (C01 extended to check CR4.SMAP). 3. Hardware boot clean |
+| Complexity | L. Several PRs |
+
+### M2-T8: Stress tests S01 and M01 as the M2 gate
+
+S01 is built in T1 and M01 in T3, alongside the work they validate. T8 is the milestone gate: both
+pass 10/10 on `-smp 4` under TCG and once under KVM on CI, and they join the regular suite.
 
 ## Milestone M3 — GPU platform safety (P0; hardware-validated)
 

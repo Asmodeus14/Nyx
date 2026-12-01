@@ -15,11 +15,9 @@
 #   B01-B07        fixed by M1-T6 (uaccess: page-table check + fault fixup; read/write bounce;
 #                  510/511, mmap and arch_prctl validated).
 #   B11, B12       fixed by M1-T7 (libs/elfload validates; execve parses BEFORE teardown).
-#   B14, L01       added by M1-T6: the race against a concurrent munmap, and the 510/511 listing.
+#   B14, L01       added by M1-T6. B14 was fixed by M2-T2 (cross-core TLB shootdown).
+#   M02, M03       added by M2-T2 (fork isolation; mprotect across cores).
+#
+# The list is EMPTY: every case passes. A new failure must be added here with a reason.
 #   C01            fixed by M1-T5 (CR0 baseline + SMEP on every core, per-core read-back line).
 
-B14   # PANIC -smp 4: a sibling thread's munmap frees a frame while another core still holds a stale
-      #       TLB entry; the read copies through it into the FREED frame and corrupts the frame
-      #       free-list (PhysAddr::new panic). -smp 1: PASS 2/2 with ~240 EFAULTs per run, which
-      #       proves the uaccess fault fixup. A stale-TLB write never faults, so it needs the
-      #       missing cross-core TLB SHOOTDOWN                                     -> M2
