@@ -54,6 +54,10 @@ jobs:
       - name: uaccess ratchet (no new raw user-pointer uses)
         run: bash tools/uaccess-ratchet.sh
 
+      # M2-T4: MEMORY_MANAGER stays an interrupt-masking lock, taken only inside memory.rs.
+      - name: MEMORY_MANAGER lock check
+        run: bash tools/mm-lock-check.sh
+
   host-tests:
     name: Host tests
     runs-on: ubuntu-latest

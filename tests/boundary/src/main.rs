@@ -528,6 +528,61 @@ fn m04() -> ! {
     child_report("M04", "parent data intact after a child unmapped the shared page", 0, ok1 && ok2 && ok3);
 }
 
+// --- M05 (M2-T4): MEMORY_MANAGER under fault + map pressure from two cores -----------------------
+
+const M05_ROUNDS: usize = 200;
+static M05_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static M05_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static M05_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static mut M05_THREAD_STACK: Stack = Stack([0; 16384]);
+
+/// Maps 16 pages, writes each, unmaps them, as fast as it can: every iteration takes and releases
+/// MEMORY_MANAGER several times from this core.
+extern "C" fn m05_mapper() -> ! {
+    while !M05_STOP.load(core::sync::atomic::Ordering::Relaxed) {
+        let a = raw(SYS_MMAP, 0, 16 * 4096, PROT_RW, 0x22, u64::MAX, 0);
+        if !is_err(a) {
+            touch_pages(a as u64, 16, 0x33);
+            raw(SYS_MUNMAP, a as u64, 16 * 4096, 0, 0, 0, 0);
+        }
+        M05_CYCLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    M05_DONE.store(true, core::sync::atomic::Ordering::Release);
+    sys_exit(0);
+}
+
+/// M05: while a sibling thread maps and unmaps on another core, fork 200 children that each take
+/// 64 copy-on-write faults (MEMORY_MANAGER from the page-fault handler), and take 64 more in the
+/// parent. Before M2-T4 this lock did not mask interrupts, so a core could deadlock against itself.
+/// PASS: every round completes, the mapper made progress, and the kernel is alive.
+///
+/// The mapper thread must be GONE before this exits: if the main thread exits first, the exit path
+/// treats it as a thread exit and the process never becomes a zombie its parent can reap (a known
+/// limitation of the current thread model, not what M05 tests).
+fn m05_finish(what: &str, ret: i64, pass: bool) -> ! {
+    M05_STOP.store(true, core::sync::atomic::Ordering::Relaxed);
+    while !M05_DONE.load(core::sync::atomic::Ordering::Acquire) { sys_yield(); }
+    sys_sleep_ms(50); // let its exit syscall finish
+    child_report("M05", what, ret, pass);
+}
+
+fn m05() -> ! {
+    let a = raw(SYS_MMAP, 0, (M01_PAGES * 4096) as u64, PROT_RW, 0x22, u64::MAX, 0);
+    if is_err(a) { child_report("M05", "setup mmap failed", a, false); }
+    unsafe { M01_BUF = a as u64; }
+    touch_pages(a as u64, M01_PAGES, 0x11);
+    let top = unsafe { (core::ptr::addr_of_mut!(M05_THREAD_STACK) as u64 + 16384) & !0xF };
+    if spawn_thread(m05_mapper, top) <= 0 { child_report("M05", "clone failed", -1, false); }
+    let base = frames_used();
+    for i in 0..M05_ROUNDS {
+        if !m01_round() { m05_finish("round failed", i as i64, false); }
+    }
+    let cycles = M05_CYCLES.load(core::sync::atomic::Ordering::Relaxed) as i64;
+    Line::new().s("[SELFTEST] child M05 rounds=").i(M05_ROUNDS as i64).s(" mapper cycles=").i(cycles)
+        .s(" frames delta=").i(frames_used() - base).s(" (informational: the mapper may be mid-cycle)").emit();
+    m05_finish("fork+CoW vs concurrent mmap/munmap", cycles, cycles > 0);
+}
+
 /// L01 (M1-T6 AC4 equivalent): list /mnt/nvme/apps through 510/511, the syscalls Files and
 /// ImageViewer use, and find known bundles in it.
 fn l01() -> (bool, i64) {
@@ -628,6 +683,7 @@ pub extern "C" fn _start() -> ! {
         "M01" => judge_return(in_child(m01), &mut d),
         "M02" => judge_return(in_child(m02), &mut d),
         "M04" => judge_return(in_child(m04), &mut d),
+        "M05" => judge_return(in_child(m05), &mut d),
         // M03: PASS if the writer stopped (CHILD_PASS) OR the process was killed by the writer's
         // fault (status 0). A stale write after mprotect is CHILD_FAIL.
         "M03" => match in_child(m03) {

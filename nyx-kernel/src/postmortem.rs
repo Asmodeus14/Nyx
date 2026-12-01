@@ -104,7 +104,7 @@ fn lock_site_name(s: u8) -> &'static str {
         LOCK_GLOBAL_SOCKETS => "GLOBAL_SOCKETS (poll_network_locked, interrupts masked)",
         LOCK_DHCP_HANDLE => "DHCP_HANDLE (poll_network_locked, interrupts masked)",
         LOCK_DNS_HANDLE => "DNS_HANDLE (poll_network_locked, interrupts masked)",
-        LOCK_MEMORY_MANAGER_V2P => "MEMORY_MANAGER via virt_to_phys (bare spin lock, no masking)",
+        LOCK_MEMORY_MANAGER_V2P => "MEMORY_MANAGER via virt_to_phys (held too long by another core)",
         LOCK_WIFI_SOCKETS => "WIFI_SOCKETS (with_sockets)",
         LOCK_WIFI_IFACE => "WIFI_IFACE (with_stack)",
         _ => "unknown lock",
