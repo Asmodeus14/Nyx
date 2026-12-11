@@ -91,9 +91,71 @@ pub enum FileDescriptor {
     /// WebContent over exactly one), and `socket(AF_UNIX)` cannot substitute: at fork time there
     /// is no name to bind and no listener to connect to.
     UnixStream {
-        rx: alloc::sync::Arc<spin::Mutex<alloc::collections::VecDeque<u8>>>,
-        tx: alloc::sync::Arc<spin::Mutex<alloc::collections::VecDeque<u8>>>,
+        rx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
+        tx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
     },
+}
+
+/// One direction of a socketpair: the bytes in flight, and the descriptor batches `sendmsg`
+/// attached to them with SCM_RIGHTS.
+///
+/// A batch is pinned to the STREAM OFFSET of the first byte it was sent with, so it arrives with
+/// that byte however the reader slices the stream. That is the property Ladybird's IPC depends
+/// on: a message and the descriptors it carries (shared bitmaps, new sockets) must be matched up
+/// on the receiving side.
+///
+/// In-flight descriptors are ordinary `FileDescriptor` clones, so a socket or file sent and not yet
+/// received stays open, exactly as on Linux. (Linux also garbage-collects a socket sent through
+/// itself; that cycle simply leaks here.)
+pub struct UnixQueue {
+    pub bytes: alloc::collections::VecDeque<u8>,
+    /// Stream offset of `bytes[0]`. Only ever grows.
+    pub head: u64,
+    /// `(offset, descriptors)`, in offset order.
+    pub fds: alloc::collections::VecDeque<(u64, alloc::vec::Vec<FileDescriptor>)>,
+}
+
+impl UnixQueue {
+    pub fn new() -> Self {
+        UnixQueue {
+            bytes: alloc::collections::VecDeque::new(),
+            head: 0,
+            fds: alloc::collections::VecDeque::new(),
+        }
+    }
+
+    /// Append `data`, with `fds` (if any) attached to its first byte.
+    pub fn push(&mut self, data: &[u8], fds: alloc::vec::Vec<FileDescriptor>) {
+        if !fds.is_empty() {
+            let at = self.head + self.bytes.len() as u64;
+            self.fds.push_back((at, fds));
+        }
+        self.bytes.extend(data.iter().copied());
+    }
+
+    /// Take up to `max` bytes, and the descriptor batch attached to the first of them if there is
+    /// one.
+    ///
+    /// Linux's rule for a unix STREAM socket, which this reproduces: one receive delivers at most
+    /// one batch, and never reads past the first byte of a later batch. So a reader that is handed
+    /// descriptors knows exactly which bytes they came with.
+    pub fn pop(&mut self, max: usize) -> (alloc::vec::Vec<u8>, Option<alloc::vec::Vec<FileDescriptor>>) {
+        let mut take = max.min(self.bytes.len());
+        let mut batch = None;
+        if let Some(&(at, _)) = self.fds.front() {
+            if at <= self.head {
+                batch = self.fds.pop_front().map(|(_, f)| f);
+                if let Some(&(next, _)) = self.fds.front() {
+                    take = take.min((next - self.head) as usize);
+                }
+            } else {
+                take = take.min((at - self.head) as usize);
+            }
+        }
+        let data: alloc::vec::Vec<u8> = self.bytes.drain(..take).collect();
+        self.head += take as u64;
+        (data, batch)
+    }
 }
 
 pub fn generate_pid() -> u64 {

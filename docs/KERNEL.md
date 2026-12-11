@@ -99,7 +99,7 @@ original instead of failing the build. Run `tools/check_dup_syscall_arms.sh` bef
 > not all — 510, 511, 541, 542 and 558 use user pointers unchecked (as of this audit). There is no
 > capability or permission model. See [`quantum/security.md`](quantum/security.md).
 
-### Linux-numbered (82 numbers)
+### Linux-numbered (88 numbers)
 
 Enough of Linux's ABI for Rust `std` (via Nyx's PAL) and **musl** to run unmodified.
 
@@ -113,7 +113,7 @@ Enough of Linux's ABI for Rust `std` (via Nyx's PAL) and **musl** to run unmodif
 | Processes / threads | 56 clone · 57 fork · 58 *spawn_thread (Nyx-specific)* · 59 execve *(POSIX: path, argv, envp — Nyx apps use native 579)* · 60 exit · 231 exit_group · 61 wait4 · 39 getpid · 186 gettid · 110 getppid · 157 prctl *(PDEATHSIG, NAME)* · 158 arch_prctl · 218 set_tid_address · 24 sched_yield · 202 futex |
 | Signals | 13 rt_sigaction · 14 rt_sigprocmask · 15 rt_sigreturn · 62 kill · 200 tkill · 234 tgkill · 131 sigaltstack |
 | Time | 35 nanosleep · 228 clock_gettime · 229 clock_getres · 230 clock_nanosleep |
-| Network | 41 socket · 42 connect · 44 sendto · 45 recvfrom |
+| Network | 41 socket · 42 connect · 44 sendto · 45 recvfrom · 46 sendmsg · 47 recvmsg *(SCM_RIGHTS on socketpairs: up to 253 fds per message, delivered with the bytes they were sent with)* · 51 getsockname · 52 getpeername · 54 setsockopt · 55 getsockopt |
 | Identity / system | 102 getuid · 104 getgid · 107 geteuid · 108 getegid · 118 getresuid · 120 getresgid *(all 0: one user)* · 63 uname · 97 getrlimit · 302 prlimit64 · 99 sysinfo |
 | Misc | 318 getrandom |
 

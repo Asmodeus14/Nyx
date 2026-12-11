@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe"
+      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -151,6 +151,8 @@ build_musl smoke    smoke.c "-Wl,-Ttext-segment=$NYX_BASE"
 build_musl ladyprep ladyprep.c "-Wl,-Ttext-segment=$NYX_BASE"
 # POSIX execve with argv + envp, close-on-exec across exec (task #14). Linux-verified first.
 build_musl execprobe execprobe.c "-Wl,-Ttext-segment=$NYX_BASE"
+# B1: SCM_RIGHTS over socketpair + sockopts (task #6). Linux-verified first.
+build_musl fdpass    fdpass.c    "-Wl,-Ttext-segment=$NYX_BASE"
 build_bare bare     "-Wl,-Ttext-segment=$NYX_BASE"
 build_cpp    cpptest cpptest.cpp "-Wl,-Ttext-segment=$NYX_BASE"
 build_libcxx cxxtest cxxtest.cpp "-Wl,-Ttext-segment=$NYX_BASE"

@@ -66,6 +66,11 @@ const ENOTEMPTY: i64 = -39;
 const EPIPE: i64 = -32;
 const EAFNOSUPPORT: i64 = -97;
 const ESOCKTNOSUPPORT: i64 = -94;
+const ENOTSOCK: i64 = -88;
+const EMSGSIZE: i64 = -90;
+const ENOPROTOOPT: i64 = -92;
+const EOPNOTSUPP: i64 = -95;
+const ENOTCONN: i64 = -107;
 
 #[repr(C)]
 pub struct SockAddrIn {
@@ -197,6 +202,116 @@ unsafe fn read_user_strv(ptr: u64, budget: &mut usize) -> Result<alloc::vec::Vec
         if cost > *budget { return Err(E2BIG); }
         *budget -= cost;
         out.push(s);
+    }
+    Ok(out)
+}
+
+/// The fields of a user `struct msghdr` that sendmsg/recvmsg use. Read once, validated once.
+struct MsgHdr {
+    iov: u64,
+    iovlen: usize,
+    control: u64,
+    controllen: usize,
+}
+
+/// UIO_MAXIOV: the most iovecs one call may name.
+const IOV_MAX: usize = 1024;
+/// SCM_MAX_FD: the most descriptors one SCM_RIGHTS message may carry. Ladybird sends up to 128.
+const SCM_MAX_FD: usize = 253;
+/// The most bytes one sendmsg copies into a unix queue. Larger is EMSGSIZE rather than a short
+/// write, because the descriptors ride on the first byte and a short write would split a message
+/// from its descriptors. Bounded because the copy lives on the 64 MiB kernel heap.
+const UNIX_SEND_MAX: usize = 4 * 1024 * 1024;
+
+unsafe fn read_msghdr(ptr: u64) -> Result<MsgHdr, i64> {
+    if !is_valid_user_ptr(ptr as *const u8, 56) || !unsafe { crate::memory::user_addr_mapped(ptr) } {
+        return Err(EFAULT);
+    }
+    let p = ptr as *const u8;
+    let m = unsafe {
+        MsgHdr {
+            iov: *(p.add(16) as *const u64),
+            iovlen: *(p.add(24) as *const u64) as usize,
+            control: *(p.add(32) as *const u64),
+            controllen: *(p.add(40) as *const u64) as usize,
+        }
+    };
+    if m.iovlen > IOV_MAX { return Err(EMSGSIZE); }
+    if m.iovlen > 0 && !is_valid_user_ptr(m.iov as *const u8, m.iovlen * 16) { return Err(EFAULT); }
+    if m.controllen > 0 && !is_valid_user_ptr(m.control as *const u8, m.controllen) { return Err(EFAULT); }
+    Ok(m)
+}
+
+/// The `i`th iovec `(base, len)`, with its buffer validated.
+unsafe fn read_iov(iov: u64, i: usize) -> Result<(u64, usize), i64> {
+    let e = (iov + (i * 16) as u64) as *const u64;
+    let (base, len) = unsafe { (*e, *e.add(1) as usize) };
+    if len > 0 && !is_valid_user_ptr(base as *const u8, len) { return Err(EFAULT); }
+    Ok((base, len))
+}
+
+unsafe fn gather_iov(m: &MsgHdr) -> Result<alloc::vec::Vec<u8>, i64> {
+    let mut out = alloc::vec::Vec::new();
+    for i in 0..m.iovlen {
+        let (base, len) = unsafe { read_iov(m.iov, i) }?;
+        if out.len() + len > UNIX_SEND_MAX { return Err(EMSGSIZE); }
+        out.extend_from_slice(unsafe { core::slice::from_raw_parts(base as *const u8, len) });
+    }
+    Ok(out)
+}
+
+unsafe fn scatter_iov(m: &MsgHdr, data: &[u8]) -> Result<(), i64> {
+    let mut off = 0;
+    for i in 0..m.iovlen {
+        if off >= data.len() { break; }
+        let (base, len) = unsafe { read_iov(m.iov, i) }?;
+        let n = len.min(data.len() - off);
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base as *mut u8, n); }
+        off += n;
+    }
+    Ok(())
+}
+
+/// Write back what recvmsg returns in the header: no source address, the control bytes used,
+/// and the flags.
+unsafe fn finish_msghdr(ptr: u64, control_used: usize, flags: u32) {
+    let p = ptr as *mut u8;
+    unsafe {
+        *(p.add(8) as *mut u32) = 0;              // msg_namelen: socketpairs are unnamed
+        *(p.add(40) as *mut u64) = control_used as u64;
+        *(p.add(48) as *mut u32) = flags;
+    }
+}
+
+/// Every descriptor named in the control buffer's SCM_RIGHTS messages, resolved against the
+/// sender's table. Any bad descriptor fails the whole call (EBADF), so nothing is half-sent.
+unsafe fn scm_rights_from_control(m: &MsgHdr, task: &crate::process::Process)
+    -> Result<alloc::vec::Vec<FileDescriptor>, i64>
+{
+    let mut out = alloc::vec::Vec::new();
+    let mut off = 0usize;
+    while m.control != 0 && off + 16 <= m.controllen {
+        let c = (m.control + off as u64) as *const u8;
+        let (clen, level, typ) = unsafe {
+            (*(c as *const u64) as usize, *(c.add(8) as *const i32), *(c.add(12) as *const i32))
+        };
+        if clen < 16 || off + clen > m.controllen { return Err(EINVAL); }
+        if level == 1 && typ == 1 { // SOL_SOCKET, SCM_RIGHTS
+            for k in 0..(clen - 16) / 4 {
+                let fd = unsafe { *(c.add(16 + 4 * k) as *const i32) };
+                if fd < 0 || fd as usize >= FD_MAX { return Err(EBADF); }
+                match &task.fd_table[fd as usize] {
+                    Some(d) => out.push(d.clone()),
+                    None => return Err(EBADF),
+                }
+                if out.len() > SCM_MAX_FD { return Err(EINVAL); }
+            }
+        } else {
+            // SCM_CREDENTIALS and friends are not implemented. Refused, not dropped: a sender
+            // that believed its credentials went through would be trusting nothing.
+            return Err(EINVAL);
+        }
+        off += (clen + 7) & !7;
     }
     Ok(out)
 }
@@ -587,7 +702,7 @@ fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
         // one reference is what "the peer is gone" means. Reading the wrong queue here would make a
         // half-closed connection look alive, which an IPC event loop would spin on forever.
         FileDescriptor::UnixStream { rx, tx } => {
-            let has_data = !rx.lock().is_empty();
+            let has_data = !rx.lock().bytes.is_empty();
             let hup = alloc::sync::Arc::strong_count(tx) == 1;
             (has_data || hup, !hup, hup)
         }
@@ -2310,8 +2425,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let sv = arg4 as *mut i32;
             if !is_valid_user_ptr(sv as *const u8, 8) { frame.rax = EFAULT as u64; return; }
 
-            let q_a = alloc::sync::Arc::new(spin::Mutex::new(alloc::collections::VecDeque::<u8>::new()));
-            let q_b = alloc::sync::Arc::new(spin::Mutex::new(alloc::collections::VecDeque::<u8>::new()));
+            let q_a = alloc::sync::Arc::new(spin::Mutex::new(crate::scheduler::UnixQueue::new()));
+            let q_b = alloc::sync::Arc::new(spin::Mutex::new(crate::scheduler::UnixQueue::new()));
 
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
@@ -3839,6 +3954,320 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 unsafe { readiness_yield(); }
             }
+        },
+
+        46 => { // SYS_SENDMSG(fd, *msghdr, flags)
+            // Ladybird's IPC: every message that carries descriptors (shared bitmaps, a socket to a
+            // new helper) goes through here as SCM_RIGHTS. Data and descriptors are copied into
+            // the kernel in one go, so the peer sees either the whole call or none of it.
+            let fd = arg1 as usize;
+            let m = match unsafe { read_msghdr(arg2) } { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+                Some(d) => d.clone(),
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            // Descriptors named in SCM_RIGHTS are resolved against the SENDER's table now, so a
+            // close() right after sendmsg cannot change what the receiver gets.
+            let fds = match unsafe { scm_rights_from_control(&m, &percpu.scheduler.tasks[curr_idx]) } {
+                Ok(v) => v,
+                Err(e) => { frame.rax = e as u64; return; }
+            };
+            match target {
+                FileDescriptor::UnixStream { tx, .. } => {
+                    let data = match unsafe { gather_iov(&m) } { Ok(d) => d, Err(e) => { frame.rax = e as u64; return; } };
+                    if data.is_empty() && !fds.is_empty() { frame.rax = EINVAL as u64; return; }
+                    if alloc::sync::Arc::strong_count(&tx) <= 2 {
+                        // 2, not 1: `target` is a clone, so our own fd table holds the other count.
+                        frame.rax = EPIPE as u64;
+                        return;
+                    }
+                    let n = data.len();
+                    tx.lock().push(&data, fds);
+                    frame.rax = n as u64;
+                }
+                _ => {
+                    // Other sockets carry data only. Each iov goes through the ordinary write path,
+                    // which already handles TCP, UDP and pipes; descriptors cannot ride on them.
+                    if !fds.is_empty() { frame.rax = EOPNOTSUPP as u64; return; }
+                    drop(target);
+                    let mut total: i64 = 0;
+                    for i in 0..m.iovlen {
+                        let (base, len) = match unsafe { read_iov(m.iov, i) } { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
+                        if len == 0 { continue; }
+                        let r = sys_write_internal(fd, base as *const u8, len) as i64;
+                        if r < 0 { frame.rax = if total > 0 { total as u64 } else { r as u64 }; return; }
+                        total += r;
+                        if (r as usize) < len { break; }
+                    }
+                    frame.rax = total as u64;
+                }
+            }
+        },
+
+        47 => { // SYS_RECVMSG(fd, *msghdr, flags)
+            const MSG_CTRUNC: u32 = 0x8;
+            const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+            let fd = arg1 as usize;
+            let m = match unsafe { read_msghdr(arg2) } { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+                Some(d) => d.clone(),
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            let mut capacity = 0usize;
+            for i in 0..m.iovlen {
+                match unsafe { read_iov(m.iov, i) } {
+                    Ok((_, len)) => capacity = capacity.saturating_add(len),
+                    Err(e) => { frame.rax = e as u64; return; }
+                }
+            }
+            match target {
+                FileDescriptor::UnixStream { rx, .. } => {
+                    let (data, batch) = rx.lock().pop(capacity);
+                    if data.is_empty() && batch.is_none() {
+                        // Same EOF rule as read(): `rx` held by our table and by `target` only
+                        // means the peer's end is gone.
+                        let eof = alloc::sync::Arc::strong_count(&rx) <= 2;
+                        unsafe { finish_msghdr(arg2, 0, 0); }
+                        frame.rax = if eof { 0 } else { EAGAIN as u64 };
+                        return;
+                    }
+                    drop(rx);
+                    if let Err(e) = unsafe { scatter_iov(&m, &data) } { frame.rax = e as u64; return; }
+
+                    let mut flags_out = 0u32;
+                    let mut control_used = 0usize;
+                    if let Some(batch) = batch {
+                        // As many as fit the caller's control buffer and fd table; the rest are
+                        // closed and MSG_CTRUNC says so, exactly Linux's contract.
+                        let room = if m.controllen >= 16 && m.control != 0 { (m.controllen - 16) / 4 } else { 0 };
+                        let task = &mut percpu.scheduler.tasks[curr_idx];
+                        let mut installed: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
+                        let mut leftover = alloc::vec::Vec::new();
+                        for d in batch.into_iter() {
+                            if installed.len() < room {
+                                if let Some(slot) = (3..FD_MAX).find(|&i| task.fd_table[i].is_none()) {
+                                    task.fd_table[slot] = Some(d);
+                                    task.set_cloexec(slot, arg3 & MSG_CMSG_CLOEXEC != 0);
+                                    installed.push(slot as i32);
+                                    continue;
+                                }
+                            }
+                            leftover.push(d);
+                        }
+                        if !leftover.is_empty() { flags_out |= MSG_CTRUNC; }
+                        drop(leftover);
+                        if !installed.is_empty() {
+                            let cmsg_len = 16 + 4 * installed.len();
+                            unsafe {
+                                let c = m.control as *mut u8;
+                                *(c as *mut u64) = cmsg_len as u64;
+                                *(c.add(8) as *mut i32) = 1; // SOL_SOCKET
+                                *(c.add(12) as *mut i32) = 1; // SCM_RIGHTS
+                                for (k, v) in installed.iter().enumerate() {
+                                    *(c.add(16 + 4 * k) as *mut i32) = *v;
+                                }
+                            }
+                            control_used = ((cmsg_len + 7) & !7).min(m.controllen);
+                        }
+                    }
+                    unsafe { finish_msghdr(arg2, control_used, flags_out); }
+                    frame.rax = data.len() as u64;
+                }
+                _ => {
+                    drop(target);
+                    let mut total: i64 = 0;
+                    for i in 0..m.iovlen {
+                        let (base, len) = match unsafe { read_iov(m.iov, i) } { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
+                        if len == 0 { continue; }
+                        let r = sys_read_internal(fd, base as *mut u8, len) as i64;
+                        if r < 0 { frame.rax = if total > 0 { total as u64 } else { r as u64 }; return; }
+                        total += r;
+                        if (r as usize) < len { break; }
+                    }
+                    unsafe { finish_msghdr(arg2, 0, 0); }
+                    frame.rax = total as u64;
+                }
+            }
+        },
+
+        54 | 55 => { // SYS_SETSOCKOPT / SYS_GETSOCKOPT(fd, level, optname, optval, optlen)
+            const SOL_SOCKET: u64 = 1;
+            const IPPROTO_TCP: u64 = 6;
+            const SO_TYPE: u64 = 3;
+            const SO_ERROR: u64 = 4;
+            const SO_SNDBUF: u64 = 7;
+            const SO_RCVBUF: u64 = 8;
+            const SO_RCVTIMEO: u64 = 20;
+            const SO_SNDTIMEO: u64 = 21;
+            const SO_ACCEPTCONN: u64 = 30;
+            const SO_PROTOCOL: u64 = 38;
+            const SO_DOMAIN: u64 = 39;
+            const TCP_NODELAY: u64 = 1;
+            let (fd, level, name, val, len) = (arg1 as usize, arg2, arg3, arg4, arg5);
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+                Some(d @ (FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. })) => d.clone(),
+                Some(_) => { frame.rax = ENOTSOCK as u64; return; }
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            let inet = match &target { FileDescriptor::Socket(m) => Some(m.clone()), _ => None };
+            let tcp_handle = inet.as_ref().and_then(|m| {
+                let k = m.lock();
+                match k.kind { SocketKind::Tcp(h) => Some((h, k.stack, k.gen)), _ => None }
+            });
+
+            if id == 54 {
+                // setsockopt. Options that only tune performance are accepted with no effect;
+                // the ones with a real meaning here are applied.
+                if val == 0 && len > 0 { frame.rax = EFAULT as u64; return; }
+                let int_val = || -> Option<i32> {
+                    if len < 4 || !is_valid_user_ptr(val as *const u8, 4) { return None; }
+                    Some(unsafe { *(val as *const i32) })
+                };
+                frame.rax = match (level, name) {
+                    (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+                        if len < 16 || !is_valid_user_ptr(val as *const u8, 16) { EINVAL as u64 } else {
+                            let (sec, usec) = unsafe { (*(val as *const i64), *(val as *const i64).add(1)) };
+                            let ms = (sec.max(0) as u64) * 1000 + (usec.max(0) as u64) / 1000;
+                            // One deadline per socket covers both directions (syscall 549's field).
+                            if let Some(m) = &inet { m.lock().timeout_ms = ms; }
+                            0
+                        }
+                    }
+                    (SOL_SOCKET, 2 | 6 | 7 | 8 | 9 | 13 | 15 | 16) => 0, // REUSEADDR BROADCAST SNDBUF RCVBUF KEEPALIVE LINGER REUSEPORT PASSCRED
+                    (IPPROTO_TCP, TCP_NODELAY) => match (int_val(), tcp_handle) {
+                        (None, _) => EINVAL as u64,
+                        (Some(v), Some((h, st, g))) => {
+                            crate::drivers::net::with_sockets(st, g, |set| {
+                                set.get_mut::<smoltcp::socket::tcp::Socket>(h).set_nagle_enabled(v == 0);
+                            });
+                            0
+                        }
+                        (Some(_), None) => 0, // not TCP: nothing to batch
+                    },
+                    (IPPROTO_TCP, 4 | 5 | 6) => 0, // KEEPIDLE KEEPINTVL KEEPCNT
+                    _ => ENOPROTOOPT as u64,
+                };
+                return;
+            }
+
+            // getsockopt: every answer here is an int except the timeouts.
+            if !is_valid_user_ptr(len as *const u8, 4) { frame.rax = EFAULT as u64; return; }
+            let room = unsafe { *(len as *const u32) } as usize;
+            let answer: i32 = match (level, name) {
+                (SOL_SOCKET, SO_TYPE) => match &target {
+                    FileDescriptor::Socket(m) => match m.lock().kind { SocketKind::Tcp(_) => 1, SocketKind::Udp(_) => 2 },
+                    _ => 1,
+                },
+                (SOL_SOCKET, SO_DOMAIN) => if inet.is_some() { 2 } else { 1 },
+                (SOL_SOCKET, SO_PROTOCOL) => match &target {
+                    FileDescriptor::Socket(m) => match m.lock().kind { SocketKind::Tcp(_) => 6, SocketKind::Udp(_) => 17 },
+                    _ => 0,
+                },
+                (SOL_SOCKET, SO_ERROR) => match tcp_handle {
+                    // How a non-blocking connect() reports its result: a TCP socket that was
+                    // given a peer and has gone back to Closed was refused. curl reads this.
+                    Some((h, st, g)) => {
+                        let has_peer = inet.as_ref().map_or(false, |m| m.lock().remote.is_some());
+                        let closed = crate::drivers::net::with_sockets(st, g, |set| {
+                            set.get_mut::<smoltcp::socket::tcp::Socket>(h).state() == smoltcp::socket::tcp::State::Closed
+                        }).unwrap_or(true);
+                        if has_peer && closed { 111 } else { 0 } // ECONNREFUSED
+                    }
+                    None => 0,
+                },
+                // The real buffer sizes: 32 KiB per TCP direction (sys_socket), 2 KiB of UDP
+                // payload. A unix queue has no limit; report one generous figure.
+                (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => match &target {
+                    FileDescriptor::Socket(m) => match m.lock().kind { SocketKind::Tcp(_) => 32768, SocketKind::Udp(_) => 2048 },
+                    _ => 262144,
+                },
+                (SOL_SOCKET, SO_ACCEPTCONN) => 0,
+                (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+                    let ms = inet.as_ref().map_or(0, |m| m.lock().timeout_ms);
+                    if room < 16 || !is_valid_user_ptr(val as *const u8, 16) { frame.rax = EINVAL as u64; return; }
+                    unsafe {
+                        *(val as *mut i64) = (ms / 1000) as i64;
+                        *(val as *mut i64).add(1) = ((ms % 1000) * 1000) as i64;
+                        *(len as *mut u32) = 16;
+                    }
+                    frame.rax = 0;
+                    return;
+                }
+                (IPPROTO_TCP, TCP_NODELAY) => match tcp_handle {
+                    Some((h, st, g)) => crate::drivers::net::with_sockets(st, g, |set| {
+                        !set.get_mut::<smoltcp::socket::tcp::Socket>(h).nagle_enabled()
+                    }).unwrap_or(false) as i32,
+                    None => 0,
+                },
+                // SO_PEERCRED is refused rather than answered: a socketpair end does not know
+                // which process holds the other end after a fork, and a wrong pid is worse.
+                _ => { frame.rax = ENOPROTOOPT as u64; return; }
+            };
+            if room < 4 || !is_valid_user_ptr(val as *const u8, 4) { frame.rax = EINVAL as u64; return; }
+            unsafe { *(val as *mut i32) = answer; *(len as *mut u32) = 4; }
+            frame.rax = 0;
+        },
+
+        51 | 52 => { // SYS_GETSOCKNAME / SYS_GETPEERNAME(fd, *addr, *addrlen)
+            let fd = arg1 as usize;
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+                Some(d) => d.clone(),
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            if !is_valid_user_ptr(arg3 as *const u8, 4) { frame.rax = EFAULT as u64; return; }
+            let room = unsafe { *(arg3 as *const u32) } as usize;
+            // The address is built in a local buffer, then truncated to the caller's room, with
+            // the FULL length reported, as POSIX specifies.
+            let mut addr = [0u8; 16];
+            let full: usize = match &target {
+                FileDescriptor::UnixStream { tx, .. } => {
+                    // An unnamed socketpair end: just the family.
+                    if id == 52 && alloc::sync::Arc::strong_count(tx) <= 2 { frame.rax = ENOTCONN as u64; return; }
+                    addr[0..2].copy_from_slice(&1u16.to_ne_bytes()); // AF_UNIX
+                    2
+                }
+                FileDescriptor::Socket(m) => {
+                    let (kind, local_port, remote, st, g) = {
+                        let k = m.lock();
+                        (k.kind.clone(), k.local_port, k.remote, k.stack, k.gen)
+                    };
+                    let endpoint = if id == 52 {
+                        match remote { Some(r) => Some((r.addr, r.port)), None => { frame.rax = ENOTCONN as u64; return; } }
+                    } else {
+                        // The local address is only known once TCP has picked a route; before
+                        // that it is the wildcard with the bound port, as on Linux.
+                        let local = match kind {
+                            SocketKind::Tcp(h) => crate::drivers::net::with_sockets(st, g, |set| {
+                                set.get_mut::<smoltcp::socket::tcp::Socket>(h).local_endpoint()
+                            }).flatten().map(|e| (e.addr, e.port)),
+                            SocketKind::Udp(_) => None,
+                        };
+                        local.or(Some((smoltcp::wire::IpAddress::v4(0, 0, 0, 0), local_port)))
+                    };
+                    let (ip, port) = endpoint.unwrap();
+                    addr[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+                    addr[2..4].copy_from_slice(&port.to_be_bytes());
+                    let smoltcp::wire::IpAddress::Ipv4(v4) = ip;
+                    addr[4..8].copy_from_slice(v4.as_bytes());
+                    16
+                }
+                _ => { frame.rax = ENOTSOCK as u64; return; }
+            };
+            let n = full.min(room);
+            if n > 0 && !is_valid_user_ptr(arg2 as *const u8, n) { frame.rax = EFAULT as u64; return; }
+            unsafe {
+                core::ptr::copy_nonoverlapping(addr.as_ptr(), arg2 as *mut u8, n);
+                *(arg3 as *mut u32) = full as u32;
+            }
+            frame.rax = 0;
         },
 
         110 => { // SYS_GETPPID
@@ -6629,14 +7058,12 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
             },
             FileDescriptor::PipeWrite(_) => return EBADF as isize,
             FileDescriptor::UnixStream { rx, .. } => {
-                let mut q = rx.lock();
-                let mut n = 0;
-                while n < len {
-                    match q.pop_front() {
-                        Some(b) => { unsafe { *buf_ptr.add(n) = b; } n += 1; }
-                        None => break,
-                    }
-                }
+                // read()/recv() have nowhere to put descriptors, so a batch attached to these bytes
+                // is dropped (closed), which is what Linux does without a control buffer. Dropped
+                // after the lock is released: closing a descriptor must not run under it.
+                let (data, _discarded) = rx.lock().pop(len);
+                let n = data.len();
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, n); }
                 if n == 0 {
                     // ★ Same rule as the pipe arm, and the reason `rx` must be BORROWED from the
                     // fd table rather than cloned: a count of 1 means we are the only holder, so
@@ -6755,8 +7182,7 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
                 // died is exactly the case the caller must notice; buffering into a queue nobody
                 // will ever drain would present as a hang instead.
                 if alloc::sync::Arc::strong_count(tx) == 1 { return EPIPE as isize; }
-                let mut q = tx.lock();
-                for &b in buf_slice { q.push_back(b); }
+                tx.lock().push(buf_slice, alloc::vec::Vec::new());
                 return len as isize;
             }
         }
