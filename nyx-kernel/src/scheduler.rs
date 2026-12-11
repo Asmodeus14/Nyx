@@ -94,6 +94,126 @@ pub enum FileDescriptor {
         rx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
         tx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
     },
+    /// `memfd_create`: anonymous memory with a file descriptor, so it can be sized (ftruncate),
+    /// mapped MAP_SHARED, and handed to another process over a socket (B1). Ladybird's
+    /// Core::AnonymousBuffer: every shared bitmap between its processes is one.
+    MemFd(alloc::sync::Arc<MemFd>),
+}
+
+/// F_SEAL_* bits, as Linux numbers them.
+pub const F_SEAL_SEAL: u32 = 0x1;
+pub const F_SEAL_SHRINK: u32 = 0x2;
+pub const F_SEAL_GROW: u32 = 0x4;
+pub const F_SEAL_WRITE: u32 = 0x8;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x10;
+
+/// The memory behind a memfd. Each frame carries one reference owned by the memfd; every mapping
+/// takes its own (see `memory::map_user_frames`). Whichever goes last (the final close, or the
+/// final munmap/exit) frees the frame, so a process may unmap first or close first.
+pub struct MemFd {
+    pub inner: spin::Mutex<MemFdInner>,
+}
+
+pub struct MemFdInner {
+    /// Physical addresses, one per page, covering `size` rounded up.
+    pub frames: alloc::vec::Vec<u64>,
+    /// Logical size: what fstat reports and what read/write stop at.
+    pub size: u64,
+    pub seals: u32,
+    /// The read/write position, shared by dups as on Linux.
+    pub offset: u64,
+}
+
+impl MemFd {
+    pub fn new(allow_sealing: bool) -> Self {
+        MemFd {
+            inner: spin::Mutex::new(MemFdInner {
+                frames: alloc::vec::Vec::new(),
+                size: 0,
+                // Without MFD_ALLOW_SEALING the memfd starts SEALED against further seals, which is
+                // how Linux says "sealing is not available on this one".
+                seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
+                offset: 0,
+            }),
+        }
+    }
+}
+
+impl MemFdInner {
+    /// Grow or shrink to `len` bytes. Growing adds zeroed pages; shrinking drops the memfd's
+    /// reference on the pages past the end (a page still mapped somewhere lives on). Err(errno).
+    pub fn resize(&mut self, len: u64) -> Result<(), i64> {
+        const EPERM: i64 = -1;
+        const ENOMEM: i64 = -12;
+        if len > self.size && self.seals & F_SEAL_GROW != 0 { return Err(EPERM); }
+        if len < self.size && self.seals & F_SEAL_SHRINK != 0 { return Err(EPERM); }
+        let want = ((len + 4095) / 4096) as usize;
+        while self.frames.len() < want {
+            match crate::memory::alloc_zeroed_frame() {
+                Some(f) => self.frames.push(f),
+                None => return Err(ENOMEM),
+            }
+        }
+        if self.frames.len() > want {
+            let gone: alloc::vec::Vec<u64> = self.frames.drain(want..).collect();
+            crate::memory::release_frames(&gone);
+        }
+        // A shrink that keeps a partial last page must zero its tail, so a later grow does not
+        // resurrect old bytes (POSIX: the extended part reads as zeros).
+        if len < self.size && len % 4096 != 0 {
+            if let Some(&last) = self.frames.last() {
+                let off = (len % 4096) as usize;
+                let virt = (last + unsafe { crate::memory::PHYS_MEM_OFFSET }) as *mut u8;
+                unsafe { core::ptr::write_bytes(virt.add(off), 0, 4096 - off); }
+            }
+        }
+        self.size = len;
+        Ok(())
+    }
+
+    /// Copy bytes out of `[off, off+len)`, clipped to the size.
+    pub fn read_at(&self, off: u64, len: usize) -> alloc::vec::Vec<u8> {
+        let end = (off + len as u64).min(self.size);
+        let mut out = alloc::vec::Vec::new();
+        let mut pos = off;
+        while pos < end {
+            let page = (pos / 4096) as usize;
+            let in_page = (pos % 4096) as usize;
+            let n = ((end - pos) as usize).min(4096 - in_page);
+            let virt = (self.frames[page] + unsafe { crate::memory::PHYS_MEM_OFFSET }) as *const u8;
+            out.extend_from_slice(unsafe { core::slice::from_raw_parts(virt.add(in_page), n) });
+            pos += n as u64;
+        }
+        out
+    }
+
+    /// Write `data` at `off`, growing the memfd if it runs past the end. Err(errno).
+    pub fn write_at(&mut self, off: u64, data: &[u8]) -> Result<usize, i64> {
+        const EPERM: i64 = -1;
+        if self.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(EPERM); }
+        let end = off + data.len() as u64;
+        if end > self.size { self.resize(end)?; }
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let page = (pos / 4096) as usize;
+            let in_page = (pos % 4096) as usize;
+            let n = (data.len() - done).min(4096 - in_page);
+            let virt = (self.frames[page] + unsafe { crate::memory::PHYS_MEM_OFFSET }) as *mut u8;
+            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(done), virt.add(in_page), n); }
+            done += n;
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for MemFd {
+    /// The last descriptor is gone: drop the memfd's reference on every frame. Mappings keep
+    /// theirs, so memory a process still has mapped stays valid after it closes the fd.
+    fn drop(&mut self) {
+        let frames = core::mem::take(&mut self.inner.get_mut().frames);
+        crate::memory::release_frames(&frames);
+    }
 }
 
 /// One direction of a socketpair: the bytes in flight, and the descriptor batches `sendmsg`

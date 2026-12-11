@@ -631,6 +631,7 @@ pub unsafe fn protect_user_range(
         // then made it writable on the next write despite PROT_READ.
         if write {
             let shared = is_counted_user_leaf(e)
+                && e & PTE_SHARED_RC == 0 // MAP_SHARED is SUPPOSED to be shared: write it in place
                 && crate::frame_meta::count(e & PHYS_MASK).map_or(e & PTE_COW != 0, |c| c > 1);
             if shared {
                 e = (e & !PTE_WRITABLE) | PTE_COW;
@@ -850,6 +851,11 @@ const PTE_PCD: u64 = 1 << 4;      // cache-disable: MMIO
 const PTE_HUGE: u64 = 1 << 7;     // PS, on a PDPT or PD entry
 const PTE_SHARED: u64 = 1 << 9;   // SHM / framebuffer: owned elsewhere, never freed by unmap or exit
 const PTE_COW: u64 = 1 << 10;     // copy-on-write: a WRITABLE page whose private copy is deferred
+/// A `MAP_SHARED` mapping of a memfd (B2). Counted like ordinary RAM (each mapping holds one
+/// reference, and unmap/exit drop it), but SHARED rather than copied: fork gives the child the
+/// same writable frame, and mprotect may make it writable while other address spaces map it.
+/// That is the whole point of a shared mapping: Ladybird's processes draw into the same bitmap.
+pub const PTE_SHARED_RC: u64 = 1 << 11;
 const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// Is this user leaf a frame this address space holds a REFERENCE to (refcounted RAM)? MMIO and
@@ -933,7 +939,12 @@ pub fn clone_user_address_space(parent_cr3: PhysAddr, child_cr3: PhysAddr) -> Re
                         let pt_entry = *parent_pt_ptr.add(i1);
                         if pt_entry & PTE_PRESENT == 0 { continue; }
 
-                        if is_counted_user_leaf(pt_entry) {
+                        if is_counted_user_leaf(pt_entry) && pt_entry & PTE_SHARED_RC != 0 {
+                            // MAP_SHARED: the child maps the SAME frame, writable as it is. No
+                            // CoW, which would quietly turn a shared mapping private.
+                            crate::frame_meta::inc(pt_entry & PHYS_MASK);
+                            *child_pt_ptr.add(i1) = pt_entry;
+                        } else if is_counted_user_leaf(pt_entry) {
                             // One more mapping of this frame: the child's.
                             crate::frame_meta::inc(pt_entry & PHYS_MASK);
                             let shared = if pt_entry & (PTE_WRITABLE | PTE_COW) != 0 {
@@ -1213,6 +1224,68 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     // If !acked, the frames are deliberately LEAKED: a stale entry may still reach them, and a
     // leak is harmless where a reuse is memory corruption.
     freed
+}
+
+/// One zeroed frame for a memfd. It starts with refcount 1, which is the MEMFD's own reference:
+/// the frame lives while the memfd holds it or any mapping does.
+pub fn alloc_zeroed_frame() -> Option<u64> {
+    let frame = allocate_frame()?;
+    let phys = frame.start_address().as_u64();
+    unsafe { core::ptr::write_bytes((phys + PHYS_MEM_OFFSET) as *mut u8, 0, 4096); }
+    Some(phys)
+}
+
+/// Drop one reference to each frame (a memfd shrinking or closing). A frame still mapped somewhere
+/// stays alive; the last reference, wherever it is, frees it.
+pub fn release_frames(frames: &[u64]) {
+    if frames.is_empty() { return; }
+    let mut lock = MEMORY_MANAGER.lock();
+    if let Some(system) = lock.as_mut() {
+        for &phys in frames {
+            system.frame_allocator.release_frame(PhysFrame::containing_address(PhysAddr::new(phys)), false);
+        }
+    }
+}
+
+/// Whether per-frame refcounts are on. A shared mapping is only safe with them: without, unmap
+/// would free a frame another process still maps.
+pub fn refcounts_enabled() -> bool { crate::frame_meta::enabled() }
+
+/// Map existing frames at `start_vaddr` in the CURRENT address space as a `MAP_SHARED` mapping
+/// (PTE_SHARED_RC), taking one reference per frame. Every page must be unmapped beforehand; a
+/// MAP_FIXED caller unmaps first.
+///
+/// On failure part-way, the pages mapped so far are unmapped again (dropping their references),
+/// so the caller is left with nothing to clean up.
+pub fn map_user_frames(start_vaddr: u64, frames: &[u64], writable: bool, exec: bool) -> Result<u64, &'static str> {
+    let mut done = 0usize;
+    let result = {
+        let mut system_lock = lock_mm_watchdog(MM_SITE_ALLOC_USER_PAGES);
+        let system = system_lock.as_mut().ok_or("Memory System not initialized")?;
+        let mut active_mapper = unsafe { active_mapper() };
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::BIT_11;
+        if writable { flags |= PageTableFlags::WRITABLE; }
+        if !exec { flags |= PageTableFlags::NO_EXECUTE; }
+        let mut r = Ok(start_vaddr);
+        for (i, &phys) in frames.iter().enumerate() {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(start_vaddr + (i as u64) * 4096));
+            let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+            match unsafe { active_mapper.map_to(page, frame, flags, &mut system.frame_allocator) } {
+                Ok(m) => {
+                    m.flush();
+                    crate::frame_meta::inc(phys);
+                    done += 1;
+                }
+                Err(MapToError::PageAlreadyMapped(_)) => { r = Err("page already mapped"); break; }
+                Err(_) => { r = Err("failed to map shared page"); break; }
+            }
+        }
+        r
+    };
+    if result.is_err() && done > 0 {
+        unmap_user_pages(start_vaddr, done);
+    }
+    result
 }
 
 pub fn create_shm_block(size: usize) -> Option<u64> {

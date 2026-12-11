@@ -71,6 +71,7 @@ const EMSGSIZE: i64 = -90;
 const ENOPROTOOPT: i64 = -92;
 const EOPNOTSUPP: i64 = -95;
 const ENOTCONN: i64 = -107;
+const ENXIO: i64 = -6;
 
 #[repr(C)]
 pub struct SockAddrIn {
@@ -672,7 +673,8 @@ unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) 
 fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
     match fd {
         // A regular file never blocks — both directions always complete. POSIX requires both bits.
-        FileDescriptor::File(_) => (true, true, false),
+        // A memfd is memory: the same.
+        FileDescriptor::File(_) | FileDescriptor::MemFd(_) => (true, true, false),
 
         FileDescriptor::PipeRead(q) => {
             let has_data = !q.lock().is_empty();
@@ -2111,18 +2113,95 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     Err(_) => frame.rax = ENOMEM as u64,
                 }
             } else {
-                if fd >= 0 && fd < FD_MAX as isize {
-                    if let Some(crate::scheduler::FileDescriptor::File(open_file)) = &task.fd_table[fd as usize] {
-                        match open_file.mmap(offset, size){
-                            Ok(phys_addr) => {
-                                if let Ok(virt_addr) = crate::memory::map_user_mmio(phys_addr, size) {
-                                    frame.rax = virt_addr;
-                                } else { frame.rax = ENOMEM as u64; }
-                            },
-                            Err(e) => frame.rax = e as u64,
+                // B2: file-backed mappings. A memfd maps its OWN frames, shared (MAP_SHARED) or as
+                // a private copy; a regular file is copied in (read-only snapshot semantics).
+                const PROT_WRITE: u64 = 0x2;
+                const PROT_EXEC: u64 = 0x4;
+                const MAP_SHARED: u64 = 0x1;
+                let (prot, flags) = (arg3, arg4);
+                let writable = prot & PROT_WRITE != 0;
+                let exec = prot & PROT_EXEC != 0;
+                if fd < 0 || fd >= FD_MAX as isize { frame.rax = EBADF as u64; return; }
+                if offset & 0xFFF != 0 { frame.rax = EINVAL as u64; return; }
+                let target = match &task.fd_table[fd as usize] {
+                    Some(d) => d.clone(),
+                    None => { frame.rax = EBADF as u64; return; }
+                };
+                // The address is chosen BEFORE any work, while `task` is still borrowed: the bump
+                // allocator lives on the task.
+                let target_addr = if addr == 0 {
+                    let next_addr = task.mmap_bump;
+                    task.mmap_bump += (num_pages as u64) * 0x1000;
+                    next_addr
+                } else { addr };
+
+                match target {
+                    crate::scheduler::FileDescriptor::MemFd(m) if flags & MAP_SHARED != 0 => {
+                        if !crate::memory::refcounts_enabled() { frame.rax = ENODEV as u64; return; }
+                        let frames = {
+                            let inner = m.inner.lock();
+                            if writable && inner.seals & (crate::scheduler::F_SEAL_WRITE | crate::scheduler::F_SEAL_FUTURE_WRITE) != 0 {
+                                frame.rax = EPERM as u64;
+                                return;
+                            }
+                            let first = offset / 4096;
+                            // Past the end there is no frame to share. Linux maps it and SIGBUSes on
+                            // touch; refusing up front says the same thing earlier.
+                            if first + num_pages > inner.frames.len() { frame.rax = ENXIO as u64; return; }
+                            inner.frames[first..first + num_pages].to_vec()
+                        };
+                        if addr != 0 { crate::memory::unmap_user_pages(target_addr, num_pages); }
+                        frame.rax = match crate::memory::map_user_frames(target_addr, &frames, writable, exec) {
+                            Ok(v) => v,
+                            Err(_) => ENOMEM as u64,
+                        };
+                    }
+                    crate::scheduler::FileDescriptor::MemFd(_) | crate::scheduler::FileDescriptor::File(_) => {
+                        // A PRIVATE copy: of a memfd (MAP_PRIVATE), or of a regular file. Fonts, ICU's
+                        // data and resources are mapped this way by Ladybird (LibCore::MappedFile).
+                        // MAP_SHARED + PROT_WRITE on a file would need write-back, which does not
+                        // exist: refused rather than silently made private.
+                        if let crate::scheduler::FileDescriptor::File(_) = &target {
+                            if flags & MAP_SHARED != 0 && writable { frame.rax = EACCES as u64; return; }
                         }
-                    } else { frame.rax = EBADF as u64; } 
-                } else { frame.rax = EBADF as u64; } 
+                        if addr != 0 { crate::memory::unmap_user_pages(target_addr, num_pages); }
+                        if crate::memory::allocate_user_pages_at(target_addr, num_pages, exec).is_err() {
+                            frame.rax = ENOMEM as u64;
+                            return;
+                        }
+                        // Copy the contents in a page at a time, through uaccess. Bytes past the end
+                        // of the file stay zero, as POSIX specifies for the last partial page.
+                        let mut ok = true;
+                        for i in 0..num_pages {
+                            let chunk: alloc::vec::Vec<u8> = match &target {
+                                crate::scheduler::FileDescriptor::MemFd(m) => m.inner.lock().read_at((offset + i * 4096) as u64, 4096),
+                                crate::scheduler::FileDescriptor::File(f) => {
+                                    let mut b = alloc::vec![0u8; 4096];
+                                    let n = f.read_at(offset + i * 4096, &mut b);
+                                    b.truncate(n);
+                                    b
+                                }
+                                _ => alloc::vec::Vec::new(),
+                            };
+                            if chunk.is_empty() { break; }
+                            if unsafe { crate::uaccess::copy_to_user(target_addr + (i * 4096) as u64, chunk.as_ptr(), chunk.len()) }.is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok && !writable {
+                            ok = unsafe { crate::memory::protect_user_range(target_addr, num_pages, false, exec) }.is_ok();
+                        }
+                        if !ok {
+                            crate::memory::unmap_user_pages(target_addr, num_pages);
+                            frame.rax = ENOMEM as u64;
+                            return;
+                        }
+                        frame.rax = target_addr;
+                    }
+                    // Pipes and sockets cannot be mapped.
+                    _ => frame.rax = ENODEV as u64,
+                }
             }
         },
         
@@ -2322,6 +2401,25 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // VFS takes the mount lock and the scheduler's task Vec can move under a live borrow.
             let file = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
                 Some(FileDescriptor::File(f)) => f.clone(),
+                Some(FileDescriptor::MemFd(m)) => {
+                    let m = m.clone();
+                    frame.rax = if id == 17 {
+                        let data = m.inner.lock().read_at(off as u64, len);
+                        match unsafe { crate::uaccess::copy_to_user(buf_ptr, data.as_ptr(), data.len()) } {
+                            Ok(()) => data.len() as u64,
+                            Err(()) => EFAULT as u64,
+                        }
+                    } else {
+                        match crate::uaccess::user_bytes(buf_ptr, len) {
+                            Some(src) => match m.inner.lock().write_at(off as u64, &src) {
+                                Ok(n) => n as u64,
+                                Err(e) => e as u64,
+                            },
+                            None => EFAULT as u64,
+                        }
+                    };
+                    return;
+                }
                 Some(_) => { frame.rax = ESPIPE as u64; return; }
                 None => { frame.rax = EBADF as u64; return; }
             };
@@ -2607,6 +2705,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // reallocated under a live reference.
             let path = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
                 Some(FileDescriptor::File(f)) => f.path.clone(),
+                Some(FileDescriptor::MemFd(m)) => {
+                    // A regular file to the caller, sized by ftruncate. Ladybird reads st_size back
+                    // to confirm a buffer is as big as it claims (AnonymousBuffer::snapshot).
+                    let size = m.inner.lock().size;
+                    let st = crate::vfs::FileStat { mode: 0o100000 | 0o600, size, ..Default::default() };
+                    unsafe { write_stat(buf, &st) };
+                    frame.rax = 0;
+                    return;
+                }
                 Some(_) => {
                     // A pipe or socket has no path. Report a plausible fstat rather than an error —
                     // libcs call fstat on every descriptor to size their I/O buffers, and failing
@@ -2791,6 +2898,29 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // sequence completes.
                 F_GETFL => frame.rax = 0,
                 F_SETFL => frame.rax = 0,
+                // F_ADD_SEALS / F_GET_SEALS: only a memfd carries seals. Ladybird seals every shared
+                // buffer against SHRINK|GROW before trusting its size (AnonymousBuffer::snapshot).
+                1033 | 1034 => match &task.fd_table[fd] {
+                    Some(FileDescriptor::MemFd(m)) => {
+                        let mut inner = m.inner.lock();
+                        if arg2 == 1034 {
+                            frame.rax = inner.seals as u64;
+                        } else {
+                            use crate::scheduler::*;
+                            let add = arg3 as u32;
+                            let known = F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE;
+                            if add & !known != 0 { frame.rax = EINVAL as u64; }
+                            else if inner.seals & F_SEAL_SEAL != 0 { frame.rax = EPERM as u64; }
+                            else {
+                                // Not checked: Linux refuses F_SEAL_WRITE (EBUSY) while a writable
+                                // shared mapping exists. Mappings are not counted per memfd here.
+                                inner.seals |= add;
+                                frame.rax = 0;
+                            }
+                        }
+                    }
+                    _ => frame.rax = EINVAL as u64,
+                },
                 _ => frame.rax = EINVAL as u64,
             }
         },
@@ -4273,6 +4403,53 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let ok = unsafe { crate::uaccess::copy_to_user(arg2, addr.as_ptr(), n) }.is_ok()
                 && crate::uaccess::write_user(arg3, &(full as u32));
             frame.rax = if ok { 0 } else { EFAULT as u64 };
+        },
+
+        319 => { // SYS_MEMFD_CREATE(name, flags)
+            const MFD_CLOEXEC: u64 = 0x1;
+            const MFD_ALLOW_SEALING: u64 = 0x2;
+            const MFD_NOEXEC_SEAL: u64 = 0x8;
+            const MFD_EXEC: u64 = 0x10;
+            // MFD_HUGETLB and anything unknown are refused: there are no huge pages to give.
+            if arg2 & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 {
+                frame.rax = EINVAL as u64;
+                return;
+            }
+            // The name is only a debugging label on Linux; it must still be a readable string.
+            match unsafe { user_cstr_raw(arg1) } {
+                Some(n) if n.len() <= 249 => {}
+                Some(_) => { frame.rax = EINVAL as u64; return; }
+                None => { frame.rax = EFAULT as u64; return; }
+            }
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
+            let task = &mut percpu.scheduler.tasks[curr_idx];
+            match (3..FD_MAX).find(|&i| task.fd_table[i].is_none()) {
+                Some(slot) => {
+                    let m = crate::scheduler::MemFd::new(arg2 & MFD_ALLOW_SEALING != 0);
+                    task.fd_table[slot] = Some(FileDescriptor::MemFd(alloc::sync::Arc::new(m)));
+                    task.set_cloexec(slot, arg2 & MFD_CLOEXEC != 0);
+                    frame.rax = slot as u64;
+                }
+                None => frame.rax = EMFILE as u64,
+            }
+        },
+
+        77 => { // SYS_FTRUNCATE(fd, length)
+            let fd = arg1 as usize;
+            let len = arg2 as i64;
+            if len < 0 { frame.rax = EINVAL as u64; return; }
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let m = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+                Some(FileDescriptor::MemFd(m)) => m.clone(),
+                // Regular files: the VFS has no truncate yet, so this is refused rather than faked.
+                Some(FileDescriptor::File(_)) => { frame.rax = EINVAL as u64; return; }
+                Some(_) => { frame.rax = EINVAL as u64; return; }
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            let r = m.inner.lock().resize(len as u64);
+            frame.rax = match r { Ok(()) => 0, Err(e) => e as u64 };
         },
 
         110 => { // SYS_GETPPID
@@ -6938,6 +7115,14 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                 let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
                 return open_file.read(buf_slice) as isize;
             },
+            FileDescriptor::MemFd(m) => {
+                // `buf_ptr` is the kernel bounce buffer here (see sys_read_internal).
+                let mut inner = m.inner.lock();
+                let data = inner.read_at(inner.offset, len);
+                inner.offset += data.len() as u64;
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, data.len()); }
+                return data.len() as isize;
+            },
             FileDescriptor::Socket(sock_mtx) => {
                 // ★ Copy everything needed out of the fd table BEFORE the wait loop below, which
                 // re-enables interrupts and yields via `int 0x41`. `task` is a raw &mut into the
@@ -7099,6 +7284,14 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     if let Some(fd_enum) = &task.fd_table[fd] {
         match fd_enum {
             FileDescriptor::File(open_file) => return open_file.write(buf_slice) as isize,
+            FileDescriptor::MemFd(m) => {
+                let mut inner = m.inner.lock();
+                let off = inner.offset;
+                return match inner.write_at(off, buf_slice) {
+                    Ok(n) => { inner.offset += n as u64; n as isize }
+                    Err(e) => e as isize,
+                };
+            },
             FileDescriptor::Socket(sock_mtx) => {
                 // Same reason as the read path: snapshot the socket before any yield, never hold a
                 // borrow of the fd table across `int 0x41`.
