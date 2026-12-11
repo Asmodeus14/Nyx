@@ -64,6 +64,7 @@ const ENOSYS: i64 = -38;
 const ENOTEMPTY: i64 = -39;
 const EPIPE: i64 = -32;
 const EAFNOSUPPORT: i64 = -97;
+const ESOCKTNOSUPPORT: i64 = -94;
 
 #[repr(C)]
 pub struct SockAddrIn {
@@ -1004,11 +1005,55 @@ fn report_user_fault(label: &str, detail: core::fmt::Arguments) {
     );
 }
 
+/// Visit every live task on EVERY core.
+///
+/// ★ `place_task` spreads processes across cores, so anything that finds a task by pid has to
+/// look at all of them. kill(2), tgkill(2) and the parent-death signal all used to scan only the
+/// calling core's list: a signal to a process that happened to land on another core reported
+/// ESRCH, or was simply never sent. Same cross-core access pattern as `wake_input_waiters` and
+/// the exit path's sibling scan (each core's `tasks` Vec is pre-reserved and only its owner pushes).
+fn for_each_live_task(mut f: impl FnMut(&mut crate::process::Process)) {
+    unsafe {
+        let active = crate::smp::ACTIVE_CORES.load(core::sync::atomic::Ordering::SeqCst);
+        if let Some(cores) = &mut crate::percpu::PER_CPU {
+            let active = active.clamp(1, cores.len());
+            for core in cores[..active].iter_mut() {
+                for t in core.scheduler.tasks.iter_mut() {
+                    if t.state != crate::scheduler::TaskState::Empty {
+                        f(t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `prctl(PR_SET_PDEATHSIG)`: post each child's chosen signal when `parent_pid` exits.
+///
+/// Linux fires this when the parent THREAD exits, and Nyx gives every thread its own pid, so
+/// matching `parent_pid` against the dying task's pid is the Linux behaviour, not an
+/// approximation. Delivery is the usual one, on the child's next return from a syscall.
+///
+/// Ladybird relies on it: every helper process is spawned with SIGKILL as its parent-death
+/// signal, so a crashed browser does not leave WebContent and RequestServer running.
+fn post_parent_death_signals(parent_pid: u64) {
+    for_each_live_task(|t| {
+        if t.parent_pid == Some(parent_pid)
+            && t.pdeathsig != 0
+            && t.state != crate::scheduler::TaskState::Zombie
+        {
+            t.sigpending |= 1u64 << (t.pdeathsig - 1);
+        }
+    });
+}
+
 fn terminate_current_user_process() -> ! {
     if GsBase::read().as_u64() != 0 {
         let percpu = crate::percpu::current();
         let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
         if curr_idx < percpu.scheduler.tasks.len() {
+            let dying_pid = percpu.scheduler.tasks[curr_idx].pid;
+            post_parent_death_signals(dying_pid);
             let task = &mut percpu.scheduler.tasks[curr_idx];
             // Collect first, free once the fd table is clear — the free path must not run while a
             // borrow of `task` is live (see destroy_socket).
@@ -1022,6 +1067,7 @@ fn terminate_current_user_process() -> ! {
                 }
                 task.fd_table[i] = None;
             }
+            task.cloexec = [0; 4];
             crate::memory::clear_user_address_space(task.cr3);
             task.state = crate::scheduler::TaskState::Zombie;
             for (stack, gen, kind) in doomed_sockets {
@@ -1876,6 +1922,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     _ => None,
                 };
                 task.fd_table[arg1 as usize] = None;
+                task.set_cloexec(arg1 as usize, false);
                 if let Some((stack, gen, kind)) = doomed { destroy_socket(stack, gen, kind); }
             }
             frame.rax = 0;
@@ -2039,15 +2086,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let target = arg1;
             let sig = arg2 as usize;
             if sig > 64 { frame.rax = EINVAL as u64; return; }
-            let percpu = crate::percpu::current();
             let mut found = false;
-            for t in percpu.scheduler.tasks.iter_mut() {
-                if t.pid == target && t.state != crate::scheduler::TaskState::Empty {
+            for_each_live_task(|t| {
+                if t.pid == target {
                     found = true;
                     // sig 0 is the existence probe: report whether the target is there, send nothing.
                     if sig != 0 { t.sigpending |= 1u64 << (sig - 1); }
                 }
-            }
+            });
             frame.rax = if found { 0 } else { ESRCH as u64 };
         },
 
@@ -2068,13 +2114,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // Unlike kill(2) this targets exactly ONE task: tids are unique, so a loop that
             // signalled every match would be masking a duplicate-pid bug rather than working.
             let mut found = false;
-            for t in percpu.scheduler.tasks.iter_mut() {
-                if t.pid == tid && t.state != crate::scheduler::TaskState::Empty {
+            for_each_live_task(|t| {
+                if !found && t.pid == tid {
                     found = true;
                     if sig != 0 { t.sigpending |= 1u64 << (sig - 1); }
-                    break;
                 }
-            }
+            });
             frame.rax = if found { 0 } else { ESRCH as u64 };
             // Delivery happens at syscall return (deliver_pending_signal), which is what makes
             // this work for abort(): musl blocks all signals around raise(), so SIGABRT is masked
@@ -2218,6 +2263,16 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 frame.rax = EAFNOSUPPORT as u64;
                 return;
             }
+            const SOCK_NONBLOCK: u64 = 0x800;
+            const SOCK_CLOEXEC: u64 = 0x80000;
+            const SOCK_STREAM: u64 = 1;
+            // The flags ride in `type`. Only a byte stream exists here, so a SOCK_DGRAM or
+            // SOCK_SEQPACKET request is refused rather than silently given stream semantics.
+            if arg2 & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM {
+                frame.rax = ESOCKTNOSUPPORT as u64;
+                return;
+            }
+            let cloexec = arg2 & SOCK_CLOEXEC != 0;
             let sv = arg4 as *mut i32;
             if !is_valid_user_ptr(sv as *const u8, 8) { frame.rax = EFAULT as u64; return; }
 
@@ -2243,14 +2298,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             task.fd_table[fd1 as usize] = Some(FileDescriptor::UnixStream {
                 rx: q_b, tx: q_a,
             });
+            task.set_cloexec(fd0 as usize, cloexec);
+            task.set_cloexec(fd1 as usize, cloexec);
             unsafe { *sv.add(0) = fd0; *sv.add(1) = fd1; }
             frame.rax = 0;
         },
 
         22 | 293 => { // SYS_PIPE / SYS_PIPE2
-            // pipe2's flags (O_CLOEXEC, O_NONBLOCK) are accepted and ignored: Nyx has no exec-time
-            // fd closing and pipes are already non-blocking on the read side. Refusing the call
-            // outright would block every libc that only knows pipe2, for no gain.
+            // pipe2's O_CLOEXEC is honoured (see `Process::cloexec`). O_NONBLOCK is accepted and
+            // ignored: pipes are already non-blocking on the read side.
+            const O_CLOEXEC: u64 = 0x80000;
+            let cloexec = id == 293 && arg2 & O_CLOEXEC != 0;
             let fd_array_ptr = arg1 as *mut i32;
             if !is_valid_user_ptr(fd_array_ptr as *const u8, 8) { frame.rax = EFAULT as u64; return; }
             
@@ -2272,6 +2330,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if read_fd != -1 && write_fd != -1 {
                 task.fd_table[read_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeRead(pipe.clone()));
                 task.fd_table[write_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeWrite(pipe));
+                task.set_cloexec(read_fd as usize, cloexec);
+                task.set_cloexec(write_fd as usize, cloexec);
                 unsafe {
                     *fd_array_ptr.add(0) = read_fd;
                     *fd_array_ptr.add(1) = write_fd;
@@ -2289,10 +2349,34 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             
             if oldfd < FD_MAX && newfd < FD_MAX {
                 if let Some(fd_obj) = task.fd_table[oldfd].clone() {
-                    task.fd_table[newfd] = Some(fd_obj);
+                    // dup2(fd, fd) is a no-op that must NOT clear the flag; any other target gets a
+                    // descriptor without close-on-exec, which is the whole point of dup2 in a
+                    // child about to exec (it is how stdout gets redirected).
+                    if oldfd != newfd {
+                        task.fd_table[newfd] = Some(fd_obj);
+                        task.set_cloexec(newfd, false);
+                    }
                     frame.rax = newfd as u64;
                 } else { frame.rax = EBADF as u64; }
             } else { frame.rax = EBADF as u64; }
+        },
+
+        292 => { // SYS_DUP3(oldfd, newfd, flags) — dup2 that can set O_CLOEXEC, and refuses old == new.
+            const O_CLOEXEC: u64 = 0x80000;
+            let (oldfd, newfd) = (arg1 as usize, arg2 as usize);
+            if arg3 & !O_CLOEXEC != 0 || oldfd == newfd { frame.rax = EINVAL as u64; return; }
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
+            let task = &mut percpu.scheduler.tasks[curr_idx];
+            if oldfd >= FD_MAX || newfd >= FD_MAX { frame.rax = EBADF as u64; return; }
+            match task.fd_table[oldfd].clone() {
+                Some(fd_obj) => {
+                    task.fd_table[newfd] = Some(fd_obj);
+                    task.set_cloexec(newfd, arg3 & O_CLOEXEC != 0);
+                    frame.rax = newfd as u64;
+                }
+                None => frame.rax = EBADF as u64,
+            }
         },
 
         // ═══════════════════════════════════════════════════════════════════════════════════════
@@ -2536,24 +2620,34 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
             if fd >= FD_MAX || task.fd_table[fd].is_none() { frame.rax = EBADF as u64; return; }
 
+            const F_DUPFD_CLOEXEC: u64 = 1030;
+            const FD_CLOEXEC: u64 = 1;
             match arg2 {
-                F_DUPFD => {
+                F_DUPFD | F_DUPFD_CLOEXEC => {
                     let fd_obj = task.fd_table[fd].clone();
                     let mut out = EMFILE;
-                    for i in (arg3 as usize).max(3)..32 {
+                    // The whole table: this stopped at 32, which is EMFILE for any process that
+                    // already holds 32 descriptors while 224 slots sit free.
+                    for i in (arg3 as usize).max(3)..FD_MAX {
                         if task.fd_table[i].is_none() {
                             task.fd_table[i] = fd_obj;
+                            task.set_cloexec(i, arg2 == F_DUPFD_CLOEXEC);
                             out = i as i64;
                             break;
                         }
                     }
                     frame.rax = out as u64;
                 }
-                // Nyx stores no per-fd flags: there is no close-on-exec (execve rebuilds the table)
-                // and no O_NONBLOCK. Report the cleared state rather than inventing one, and accept
-                // the setters so a libc's start-up sequence completes.
-                F_GETFD | F_GETFL => frame.rax = 0,
-                F_SETFD | F_SETFL => frame.rax = 0,
+                F_GETFD => frame.rax = if task.is_cloexec(fd) { FD_CLOEXEC } else { 0 },
+                F_SETFD => {
+                    task.set_cloexec(fd, arg3 & FD_CLOEXEC != 0);
+                    frame.rax = 0;
+                }
+                // No per-descriptor status flags are stored (O_NONBLOCK lives on the socket
+                // itself). Report the cleared state and accept the setter, so a libc's start-up
+                // sequence completes.
+                F_GETFL => frame.rax = 0,
+                F_SETFL => frame.rax = 0,
                 _ => frame.rax = EINVAL as u64,
             }
         },
@@ -2729,6 +2823,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 thread.launch_arg = parent.launch_arg.clone();
                 for i in 0..FD_MAX {
                     if let Some(fd) = &parent.fd_table[i] { thread.fd_table[i] = Some(fd.clone()); }
+                    if parent.is_cloexec(i) { thread.set_cloexec(i, true); }
                 }
             }
 
@@ -2827,6 +2922,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // Same for the launch argument: until the child execve's it is still running the
                 // parent's program, and that program's argument is still the one that describes it.
                 child.launch_arg = parent.launch_arg.clone();
+                // ★ The thread pointer (FS base) is part of the user context fork copies, like RSP.
+                // Read from the MSR, not `parent.saved_fs_base`: that field is only written when
+                // the parent is switched OUT, so for the running parent it is stale. Leaving it at
+                // 0 made the child's first TLS access fault at address 0: musl's fork reads
+                // __pthread_self() through %fs immediately, so every musl program that forked
+                // lost its child (found by tests/helloc/ladyprep.c). The Terminal never hit it
+                // because its child calls execve without touching TLS.
+                child.saved_fs_base = x86_64::registers::model_specific::FsBase::read().as_u64();
+                child.pdeathsig = 0; // Linux clears the parent-death signal in a fork child.
 
                 // 1. Share memory frames (CoW implementation). Fallible: on OOM mid-walk, tear the
                 // half-built child address space back down and fail the fork gracefully.
@@ -2859,6 +2963,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     if let Some(fd) = &parent.fd_table[i] {
                         child.fd_table[i] = Some(fd.clone());
                     }
+                    if parent.is_cloexec(i) { child.set_cloexec(i, true); }
                 }
             }
 
@@ -2942,6 +3047,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     if let Some(fd) = &parent.fd_table[i] {
                         thread.fd_table[i] = Some(fd.clone());
                     }
+                    if parent.is_cloexec(i) { thread.set_cloexec(i, true); }
                 }
             }
 
@@ -3084,6 +3190,31 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     }
                 };
 
+                // 2b. Close every close-on-exec descriptor. HERE, after the parse succeeded and
+                //     before teardown: a refused exec must leave the caller's fds untouched, and
+                //     past this point the old program cannot run again anyway. Sockets are collected
+                //     and destroyed after the borrow ends (see destroy_socket), then percpu is
+                //     re-read because that path may yield.
+                let doomed = {
+                    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+                    let task = &mut percpu.scheduler.tasks[curr_idx];
+                    let mut doomed = alloc::vec::Vec::new();
+                    for i in 0..FD_MAX {
+                        if !task.is_cloexec(i) { continue; }
+                        if let Some(FileDescriptor::Socket(m)) = &task.fd_table[i] {
+                            if alloc::sync::Arc::strong_count(m) == 1 {
+                                let s = m.lock();
+                                doomed.push((s.stack, s.gen, s.kind.clone()));
+                            }
+                        }
+                        task.fd_table[i] = None;
+                    }
+                    task.cloexec = [0; 4];
+                    doomed
+                };
+                for (stack, gen, kind) in doomed { destroy_socket(stack, gen, kind); }
+                let percpu = crate::percpu::current();
+
                 let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                 let task = &mut percpu.scheduler.tasks[curr_idx];
 
@@ -3171,6 +3302,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
             let exit_code = arg1 as i64;
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            let dying_pid = percpu.scheduler.tasks[curr_idx].pid;
+            post_parent_death_signals(dying_pid);
             let task = &mut percpu.scheduler.tasks[curr_idx];
 
             let my_cr3 = task.cr3;
@@ -3192,6 +3325,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // Safely drop our reference to the FD
                 task.fd_table[i] = None;
             }
+            task.cloexec = [0; 4];
             for (stack, gen, kind) in doomed_sockets {
                 destroy_socket(stack, gen, kind);
             }
@@ -3427,6 +3561,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             task.fd_table[i] = Some(crate::scheduler::FileDescriptor::File(
                                 alloc::sync::Arc::new(crate::vfs::OpenFile::new(vnode)),
                             ));
+                            task.set_cloexec(i, flags & 0x80000 != 0); // O_CLOEXEC
                             got = i as isize;
                             break;
                         }
@@ -3627,6 +3762,183 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 unsafe { readiness_yield(); }
             }
+        },
+
+        110 => { // SYS_GETPPID
+            // The task that forked (or cloned) this one; 0 for a task nobody created, as for
+            // Linux's init. Ladybird checks it right after fork to catch a parent that died first.
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = 0; return; }
+            frame.rax = percpu.scheduler.tasks[curr_idx].parent_pid.unwrap_or(0);
+        },
+
+        157 => { // SYS_PRCTL(option, arg2, ...)
+            const PR_SET_PDEATHSIG: u64 = 1;
+            const PR_GET_PDEATHSIG: u64 = 2;
+            const PR_SET_NAME: u64 = 15;
+            const PR_GET_NAME: u64 = 16;
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = ESRCH as u64; return; }
+            match arg1 {
+                PR_SET_PDEATHSIG => {
+                    if arg2 > 64 { frame.rax = EINVAL as u64; return; }
+                    percpu.scheduler.tasks[curr_idx].pdeathsig = arg2 as u8;
+                    frame.rax = 0;
+                }
+                PR_GET_PDEATHSIG => {
+                    let out = arg2 as *mut i32;
+                    if !is_valid_user_ptr(out as *const u8, 4) { frame.rax = EFAULT as u64; return; }
+                    unsafe { *out = percpu.scheduler.tasks[curr_idx].pdeathsig as i32; }
+                    frame.rax = 0;
+                }
+                PR_SET_NAME => {
+                    // Up to 16 bytes, NUL-terminated; a longer name is silently cut, as on Linux.
+                    let src = arg2 as *const u8;
+                    if !is_valid_user_ptr(src, 1) { frame.rax = EFAULT as u64; return; }
+                    let mut name = [0u8; 16];
+                    for (i, slot) in name.iter_mut().enumerate().take(15) {
+                        if !is_valid_user_ptr(unsafe { src.add(i) }, 1) { break; }
+                        let b = unsafe { *src.add(i) };
+                        if b == 0 { break; }
+                        *slot = b;
+                    }
+                    percpu.scheduler.tasks[curr_idx].comm = name;
+                    frame.rax = 0;
+                }
+                PR_GET_NAME => {
+                    let out = arg2 as *mut u8;
+                    if !is_valid_user_ptr(out, 16) { frame.rax = EFAULT as u64; return; }
+                    let name = percpu.scheduler.tasks[curr_idx].comm;
+                    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, 16); }
+                    frame.rax = 0;
+                }
+                // Refused, not faked: an option that silently "succeeded" would let a program
+                // believe a security or scheduling property holds when it does not.
+                _ => frame.rax = EINVAL as u64,
+            }
+        },
+
+        102 | 104 | 107 | 108 => { // SYS_GETUID / GETGID / GETEUID / GETEGID
+            // Nyx has one user and no permission model: everything runs as uid/gid 0. Honest,
+            // and what a program asking "am I root?" should hear on a system without users.
+            frame.rax = 0;
+        },
+
+        118 | 120 => { // SYS_GETRESUID / SYS_GETRESGID(*real, *effective, *saved)
+            for p in [arg1, arg2, arg3] {
+                if !is_valid_user_ptr(p as *const u8, 4) { frame.rax = EFAULT as u64; return; }
+            }
+            unsafe { *(arg1 as *mut u32) = 0; *(arg2 as *mut u32) = 0; *(arg3 as *mut u32) = 0; }
+            frame.rax = 0;
+        },
+
+        63 => { // SYS_UNAME(*utsname) — six 65-byte NUL-terminated fields.
+            let out = arg1 as *mut u8;
+            if !is_valid_user_ptr(out, 6 * 65) { frame.rax = EFAULT as u64; return; }
+            let fields: [&[u8]; 6] = [b"Nyx", b"nyx", b"0.1", b"Nyx", b"x86_64", b"(none)"];
+            unsafe {
+                core::ptr::write_bytes(out, 0, 6 * 65);
+                for (i, f) in fields.iter().enumerate() {
+                    core::ptr::copy_nonoverlapping(f.as_ptr(), out.add(i * 65), f.len());
+                }
+            }
+            frame.rax = 0;
+        },
+
+        97 | 302 => { // SYS_GETRLIMIT(resource, *old) / SYS_PRLIMIT64(pid, resource, *new, *old)
+            const RLIM_INFINITY: u64 = u64::MAX;
+            const RLIMIT_STACK: u64 = 3;
+            const RLIMIT_CORE: u64 = 4;
+            const RLIMIT_NOFILE: u64 = 7;
+            let (resource, new_ptr, old_ptr) =
+                if id == 97 { (arg1, 0u64, arg2) } else { (arg2, arg3, arg4) };
+            if id == 302 && arg1 != 0 {
+                let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+                if curr_idx >= percpu.scheduler.tasks.len()
+                    || percpu.scheduler.tasks[curr_idx].pid != arg1
+                {
+                    frame.rax = ESRCH as u64; // only the caller's own limits exist to query
+                    return;
+                }
+            }
+            // The limits that are real: the fd table size, and the 32-page stack execve maps.
+            // Everything else has no limit to report.
+            let (cur, max) = match resource {
+                RLIMIT_NOFILE => (FD_MAX as u64, FD_MAX as u64),
+                RLIMIT_STACK => (32 * 4096, 32 * 4096),
+                RLIMIT_CORE => (0, 0), // no core dumps are ever written
+                0..=15 => (RLIM_INFINITY, RLIM_INFINITY),
+                _ => { frame.rax = EINVAL as u64; return; }
+            };
+            if new_ptr != 0 {
+                if !is_valid_user_ptr(new_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
+                let (nc, nm) = unsafe { (*(new_ptr as *const u64), *(new_ptr as *const u64).add(1)) };
+                // Raising past the hard limit is EPERM, as for an unprivileged Linux process.
+                // Lowering is accepted but NOT enforced — there is nothing here to enforce it with.
+                if nc > nm || nm > max { frame.rax = EPERM as u64; return; }
+            }
+            if old_ptr != 0 {
+                if !is_valid_user_ptr(old_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
+                unsafe { *(old_ptr as *mut u64) = cur; *(old_ptr as *mut u64).add(1) = max; }
+            }
+            frame.rax = 0;
+        },
+
+        99 => { // SYS_SYSINFO(*sysinfo) — 112 bytes on x86_64.
+            let out = arg1 as *mut u8;
+            if !is_valid_user_ptr(out, 112) { frame.rax = EFAULT as u64; return; }
+            use core::sync::atomic::Ordering::Relaxed;
+            let total = crate::memory::FRAMES_TOTAL.load(Relaxed) * 4096;
+            let used = crate::memory::FRAMES_USED.load(Relaxed) * 4096;
+            let uptime = crate::time::UPTIME_MS.load(Relaxed) / 1000;
+            let procs = percpu.scheduler.tasks.iter()
+                .filter(|t| t.state != crate::scheduler::TaskState::Empty)
+                .count()
+                .min(u16::MAX as usize) as u16;
+            unsafe {
+                core::ptr::write_bytes(out, 0, 112);
+                let w = |off: usize, v: u64| *(out.add(off) as *mut u64) = v;
+                w(0, uptime);
+                // loads[3] stay 0: no load average is tracked, and a made-up one is worse.
+                w(32, total);                       // totalram
+                w(40, total.saturating_sub(used));  // freeram
+                // sharedram, bufferram, swap: none exist.
+                *(out.add(80) as *mut u16) = procs;
+                *(out.add(104) as *mut u32) = 1;    // mem_unit: the sizes above are in bytes
+            }
+            frame.rax = 0;
+        },
+
+        229 => { // SYS_CLOCK_GETRES(clockid, *timespec) — what clock_gettime above can resolve.
+            let ts = arg2 as *mut i64;
+            if arg2 != 0 {
+                if !is_valid_user_ptr(ts as *const u8, 16) { frame.rax = EFAULT as u64; return; }
+                // CLOCK_REALTIME comes from the RTC, whole seconds; every other clock from the
+                // millisecond uptime counter.
+                let (sec, nsec) = if arg1 == 0 { (1i64, 0i64) } else { (0, 1_000_000) };
+                unsafe { *ts = sec; *ts.add(1) = nsec; }
+            }
+            frame.rax = 0;
+        },
+
+        95 => { // SYS_UMASK(mask) -> previous mask
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = 0o022; return; }
+            let task = &mut percpu.scheduler.tasks[curr_idx];
+            let old = task.umask;
+            task.umask = (arg1 as u32) & 0o777;
+            frame.rax = old as u64;
+        },
+
+        74 | 75 => { // SYS_FSYNC / SYS_FDATASYNC(fd)
+            // Nothing to flush: lwext4 enables its write-back block cache only inside a single
+            // operation and writes it out before returning, so every completed write is already
+            // on the device. Still validates the fd, so a bad one is EBADF as it should be.
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            let ok = curr_idx < percpu.scheduler.tasks.len()
+                && (arg1 as usize) < FD_MAX
+                && percpu.scheduler.tasks[curr_idx].fd_table[arg1 as usize].is_some();
+            frame.rax = if ok { 0 } else { EBADF as u64 };
         },
 
         39 | 186 => { // SYS_GETPID / SYS_GETTID (threads carry their own pid here).
@@ -6410,9 +6722,18 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
     // the handle below is an index into this stack's SocketSet and is meaningless in the other one.
     let (stack, gen) = crate::drivers::net::active_stack();
 
-    // 🔥 MILESTONE 3.1: Linux checks if SOCK_NONBLOCK (2048 / 0x800) is set in the type parameter
-    let is_non_blocking = (_typ & 2048) != 0;
-    let clean_type = _typ & !2048; // Strip the flag out to get the raw type (1 = TCP, 2 = UDP)
+    // Both flags ride in `type`: SOCK_NONBLOCK (0x800) and SOCK_CLOEXEC (0x80000).
+    //
+    // ★ Only SOCK_NONBLOCK used to be stripped, and anything that was not exactly 1 fell through
+    // to the UDP branch below. So socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0) — what curl and
+    // Ladybird always ask for — silently returned a UDP socket for a TCP request. Strip both, and
+    // refuse a type that is neither stream nor datagram instead of guessing.
+    const SOCK_NONBLOCK: u64 = 0x800;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    let is_non_blocking = (_typ & SOCK_NONBLOCK) != 0;
+    let cloexec = (_typ & SOCK_CLOEXEC) != 0;
+    let clean_type = _typ & !(SOCK_NONBLOCK | SOCK_CLOEXEC); // 1 = TCP, 2 = UDP
+    if clean_type != 1 && clean_type != 2 { return ESOCKTNOSUPPORT; }
     let local_port = next_local_port();
 
     let handle = crate::drivers::net::with_sockets(stack, gen, |sockets| {
@@ -6459,6 +6780,7 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
                         timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
                     };
                     task.fd_table[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
+                    task.set_cloexec(i, cloexec);
                     break 'place Some(i as i64);
                 }
             }

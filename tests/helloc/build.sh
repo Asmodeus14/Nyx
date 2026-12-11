@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop"
+      "$OUT/eventloop" "$OUT/ladyprep"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -144,6 +144,8 @@ build_bare() {  # $1 = output name, $2... = extra linker flags
 build_musl hello    hello.c "-Wl,-Ttext-segment=$NYX_BASE"
 build_musl hello_lo hello.c                          # gcc's default 0x400000 — the regression test
 build_musl smoke    smoke.c "-Wl,-Ttext-segment=$NYX_BASE"
+# Ladybird prerequisites batch 1 (docs/roadmap/ladybird-B5-audit.md). Linux-verified on the host first.
+build_musl ladyprep ladyprep.c "-Wl,-Ttext-segment=$NYX_BASE"
 build_bare bare     "-Wl,-Ttext-segment=$NYX_BASE"
 build_cpp    cpptest cpptest.cpp "-Wl,-Ttext-segment=$NYX_BASE"
 build_libcxx cxxtest cxxtest.cpp "-Wl,-Ttext-segment=$NYX_BASE"

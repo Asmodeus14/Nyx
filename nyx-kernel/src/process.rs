@@ -399,6 +399,24 @@ pub struct Process {
     /// it is always length `FD_MAX` — never grown or shrunk — so `fd_table[i]` is safe exactly when
     /// `i < FD_MAX`, and every caller still has to check.
     pub fd_table: alloc::vec::Vec<Option<FileDescriptor>>,
+    /// Close-on-exec, one bit per `fd_table` slot (`FD_MAX` = 256 bits).
+    ///
+    /// Invariant: a bit is set only while its slot holds a descriptor. Every path that empties a
+    /// slot clears the bit, so a newly allocated descriptor always starts without it, and only the
+    /// calls that ask for it (`O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, `F_DUPFD_CLOEXEC`, `dup3`)
+    /// ever set one. `execve` closes every flagged descriptor once the new image is committed.
+    ///
+    /// Before this, close-on-exec was accepted and ignored, so every child inherited every
+    /// descriptor its parent had, including the parent's own end of each socketpair. A child
+    /// holding its parent's end never sees EOF when the parent dies, so it never exits either.
+    pub cloexec: [u64; 4],
+    /// `prctl(PR_SET_PDEATHSIG)`: the signal to post to THIS task when its parent exits, or 0.
+    pub pdeathsig: u8,
+    /// `prctl(PR_SET_NAME)`: the 15-byte name, NUL-padded. Nothing reads it but `PR_GET_NAME`.
+    pub comm: [u8; 16],
+    /// The file mode creation mask. Recorded and returned by `umask(2)`; Nyx's filesystems do not
+    /// apply modes yet, so it changes nothing else.
+    pub umask: u32,
     /// Current working directory, always stored absolute and without a trailing slash (except for
     /// the root itself). Inherited across fork and preserved across execve, which is what makes a
     /// shell's `cd` stick for the commands it launches.
@@ -480,6 +498,25 @@ pub struct Process {
 pub const KERNEL_STACK_PAGES: usize = 4;
 
 impl Process {
+    /// Whether `fd` is marked close-on-exec. Out-of-range is simply "no".
+    pub fn is_cloexec(&self, fd: usize) -> bool {
+        fd < FD_MAX && self.cloexec[fd / 64] & (1u64 << (fd % 64)) != 0
+    }
+
+    /// Mark or clear close-on-exec on `fd`. Out-of-range is ignored: callers check the fd against
+    /// the table before they get here.
+    pub fn set_cloexec(&mut self, fd: usize, on: bool) {
+        if fd >= FD_MAX {
+            return;
+        }
+        let bit = 1u64 << (fd % 64);
+        if on {
+            self.cloexec[fd / 64] |= bit;
+        } else {
+            self.cloexec[fd / 64] &= !bit;
+        }
+    }
+
     pub fn new() -> Result<Self, &'static str> {
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         
@@ -495,6 +532,10 @@ impl Process {
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000, 
             fd_table: alloc::vec![None; FD_MAX],
+            cloexec: [0; 4],
+            pdeathsig: 0,
+            comm: [0; 16],
+            umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
             clear_child_tid: 0,
@@ -530,6 +571,10 @@ impl Process {
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000,
             fd_table: alloc::vec![None; FD_MAX],
+            cloexec: [0; 4],
+            pdeathsig: 0,
+            comm: [0; 16],
+            umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
             clear_child_tid: 0,
@@ -575,6 +620,10 @@ impl Process {
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000,
             fd_table: alloc::vec![None; FD_MAX],
+            cloexec: [0; 4],
+            pdeathsig: 0,
+            comm: [0; 16],
+            umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
             clear_child_tid: 0,
