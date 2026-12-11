@@ -43,6 +43,7 @@ const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const EINTR: i64 = -4;
 const ENOEXEC: i64 = -8;
+const E2BIG: i64 = -7;
 const EBADF: i64 = -9;
 const EIO: i64 = -5;
 const EAGAIN: i64 = -11;
@@ -165,6 +166,39 @@ unsafe fn user_cstr_raw(ptr: u64) -> Option<alloc::string::String> {
         buf.push(b);
     }
     None // no terminator within PATH_MAX: refuse rather than keep walking
+}
+
+/// The most string bytes (argv + envp, NULs included) one `execve` may pass. They are copied onto
+/// the new program's stack, which is 32 pages (128 KiB), so this leaves room for the auxv, the
+/// pointer arrays and the program's own frames. Over it is `E2BIG`, as on Linux.
+const EXEC_STRINGS_MAX: usize = 64 * 1024;
+/// The most entries in either vector. Bounds the walk over a user pointer array.
+const EXEC_VECTOR_MAX: usize = 1024;
+
+/// Copy a NULL-terminated `char *[]` (argv or envp) out of user memory.
+///
+/// A null array pointer is an empty vector, as Linux treats it. Every pointer slot and every
+/// string is validated before it is read (see `user_cstr_raw`): a bad pointer is EFAULT for the
+/// caller, never a kernel-mode fault. `budget` is shared across both vectors and charged for each
+/// string plus its NUL.
+unsafe fn read_user_strv(ptr: u64, budget: &mut usize) -> Result<alloc::vec::Vec<alloc::string::String>, i64> {
+    let mut out = alloc::vec::Vec::new();
+    if ptr == 0 { return Ok(out); }
+    for i in 0..=EXEC_VECTOR_MAX {
+        if i == EXEC_VECTOR_MAX { return Err(E2BIG); } // no NULL terminator within the cap
+        let slot = ptr.checked_add((i * 8) as u64).ok_or(EFAULT)?;
+        if !is_valid_user_ptr(slot as *const u8, 8) || !unsafe { crate::memory::user_addr_mapped(slot) } {
+            return Err(EFAULT);
+        }
+        let s_ptr = unsafe { (slot as *const u64).read_volatile() };
+        if s_ptr == 0 { break; }
+        let s = unsafe { user_cstr_raw(s_ptr) }.ok_or(EFAULT)?;
+        let cost = s.len() + 1;
+        if cost > *budget { return Err(E2BIG); }
+        *budget -= cost;
+        out.push(s);
+    }
+    Ok(out)
 }
 
 /// `AT_FDCWD`, as every `*at()` syscall spells it.
@@ -3100,9 +3134,21 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
         },
           
        
-        59 => { // sys_execve
+        // ★ Two front ends, one exec.
+        //
+        //   59  POSIX execve(path, argv, envp): what musl and every C/C++ program call. Ladybird
+        //       starts each helper with a full argv and passes its socket through the
+        //       environment (SOCKET_TAKEOVER), so this is a hard prerequisite.
+        //   579 Nyx-native exec(path ptr, len, arg ptr, len): what 59 used to be. `libs/api` and
+        //       the std PAL call it; it gives the new program argv = [path] or [path, arg] and
+        //       the default environment.
+        //
+        // Until this split, 59 WAS the native shape, so musl's execve passed `argv` where a length
+        // was expected and every musl program that tried to exec failed.
+        59 | 579 => {
             crate::serial::bc("[exec");
             crate::postmortem::mark(crate::postmortem::PM_EXEC_ENTER);
+            let (path_str, launch_arg, exec_argv, exec_envp) = if id == 579 {
             let ptr = arg1 as *const u8;
             let len = arg2 as usize;
             // FIRST thing, before touching the pointer: this is the line that says whether the arm
@@ -3160,6 +3206,33 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         return;
                     }
                 }
+            };
+            let mut argv = alloc::vec![path_str.clone()];
+            if !launch_arg.is_empty() { argv.push(launch_arg.clone()); }
+            (path_str, launch_arg, argv, None)
+            } else {
+                // POSIX. Path, argv and envp are all copied into kernel memory HERE, before the
+                // caller's address space is torn down, for the same reason as the native strings.
+                crate::serial_println!("[EXEC] posix: path={:#x} argv={:#x} envp={:#x}", arg1, arg2, arg3);
+                let path_str = match unsafe { user_cstr(arg1) } {
+                    Some(p) if !p.is_empty() => p,
+                    Some(_) => { frame.rax = ENOENT as u64; return; }
+                    None => { frame.rax = EFAULT as u64; return; }
+                };
+                // One byte budget across both vectors, as the kernel's ARG_MAX is one limit.
+                let mut budget = EXEC_STRINGS_MAX;
+                let argv = match unsafe { read_user_strv(arg2, &mut budget) } {
+                    Ok(v) => v,
+                    Err(e) => { frame.rax = e as u64; return; }
+                };
+                let envp = match unsafe { read_user_strv(arg3, &mut budget) } {
+                    Ok(v) => v,
+                    Err(e) => { frame.rax = e as u64; return; }
+                };
+                // `sys_launch_arg` keeps meaning "the file this program was asked to open", which
+                // for a POSIX launch is argv[1] when there is one.
+                let launch_arg = argv.get(1).cloned().unwrap_or_default();
+                (path_str, launch_arg, argv, Some(envp))
             };
 
             // 2. Read the file using the safe Kernel String
@@ -3247,9 +3320,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
                         // B2: build the SysV entry stack (argc/argv/envp/auxv) in the freshly loaded
                         // address space so a std runtime can start. We're already on the task's CR3.
-                        let arg = if launch_arg.is_empty() { None } else { Some(launch_arg.as_str()) };
                         let entry_rsp = unsafe {
-                            crate::process::build_initial_stack(stack_top, &path_str, arg, &loaded)
+                            crate::process::build_initial_stack(
+                                stack_top, &exec_argv, exec_envp.as_deref(), &loaded,
+                            )
                         };
                         // Also kept on the task, because a `no_std` app cannot read its own argv —
                         // see `Process::launch_arg`. REPLACED, not merged: this describes the
@@ -3293,7 +3367,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     }
                 }
             }
-            frame.rax = (-1i64) as u64; // File Not Found or Parse Error
+            // Reached when the file could not be read (a parse failure is ENOEXEC above, with the
+            // caller intact). It used to be -1, which a libc reports as EPERM: `execvp`'s PATH
+            // search keys off ENOENT, and "operation not permitted" pointed nowhere near a typo.
+            frame.rax = ENOENT as u64;
         },
 
         60 | 231 => { // SYS_EXIT / SYS_EXIT_GROUP (single-threaded teardown covers both here)

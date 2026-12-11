@@ -19,7 +19,9 @@ use crate::sys::unsupported;
 use crate::{fmt, io};
 
 const SYS_FORK: usize = 57;
-const SYS_EXECVE: usize = 59;
+// Nyx-native exec `(path ptr, len, arg ptr, len)`. Syscall 59 is POSIX execve(path, argv, envp)
+// since the split; this PAL still speaks the native shape, so it uses the native number.
+const SYS_EXECVE: usize = 579;
 const SYS_WAIT4: usize = 61;
 const SYS_EXIT: usize = 60;
 const SYS_GETPID: usize = 39;

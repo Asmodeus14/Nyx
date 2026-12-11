@@ -245,36 +245,33 @@ const AT_NYX_TLS_ALIGN: u64 = 0x7000_0004;
 /// unvalidated user read) for a caller that does not exist. Widen it when one does.
 pub unsafe fn build_initial_stack(
     stack_top: u64,
-    argv0: &str,
-    argv1: Option<&str>,
+    argv: &[alloc::string::String],
+    envp: Option<&[alloc::string::String]>,
     elf: &LoadedElf,
 ) -> u64 {
     // A small bump area growing DOWN from the top holds the string/aux data the pointers reference.
     let mut p = stack_top & !0xF;
 
-    // 1. argv[0] string (NUL-terminated).
-    let bytes = argv0.as_bytes();
-    p -= (bytes.len() + 1) as u64;
-    let argv0_ptr = p;
-    core::ptr::copy_nonoverlapping(bytes.as_ptr(), argv0_ptr as *mut u8, bytes.len());
-    *((argv0_ptr + bytes.len() as u64) as *mut u8) = 0;
+    // Copy one NUL-terminated string below `p`; returns its user address.
+    let push_str = |p: &mut u64, s: &str| -> u64 {
+        let b = s.as_bytes();
+        *p -= (b.len() + 1) as u64;
+        core::ptr::copy_nonoverlapping(b.as_ptr(), *p as *mut u8, b.len());
+        *((*p + b.len() as u64) as *mut u8) = 0;
+        *p
+    };
 
-    // 1a. argv[1], if the program was launched with one.
-    let argv1_ptr = argv1.map(|a| {
-        let b = a.as_bytes();
-        p -= (b.len() + 1) as u64;
-        core::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len());
-        *((p + b.len() as u64) as *mut u8) = 0;
-        p
-    });
+    // 1. argv strings. POSIX `execve` passes the caller's whole vector; the native exec passes the
+    //    path plus at most one argument (see `SYS_EXEC_NATIVE`).
+    let argv_ptrs: alloc::vec::Vec<u64> = argv.iter().map(|a| push_str(&mut p, a)).collect();
 
-    // 1b. The environment. This used to be a bare NULL, so `getenv` returned null for everything.
+    // 1b. The environment: the caller's, when POSIX `execve` supplied one, else the default below.
     //
-    // Deliberately SHORT, and every value points somewhere that actually exists. An environment is
-    // a set of promises about the filesystem: a program told `HOME=/home/nyx` will try to write
-    // there, and on a system with no such directory that surfaces as a permission-shaped failure
-    // far from the cause. `/mnt/nvme` is the real writable root, so `$HOME/.config` resolves to a
-    // path whose parent exists and which the app can mkdir for itself.
+    // The default is deliberately SHORT, and every value points somewhere that actually exists. An
+    // environment is a set of promises about the filesystem: a program told `HOME=/home/nyx` will
+    // try to write there, and on a system with no such directory that surfaces as a
+    // permission-shaped failure far from the cause. `/mnt/nvme` is the real writable root, so
+    // `$HOME/.config` resolves to a path whose parent exists and which the app can mkdir for itself.
     //
     // TMPDIR is stated rather than left implicit even though libc++ falls back to /tmp on its own:
     // the fallback order (TMPDIR, TMP, TEMP, TEMPDIR, /tmp) is a libc++ detail, and other
@@ -287,14 +284,10 @@ pub unsafe fn build_initial_stack(
         "TZ=UTC",
         "USER=nyx",
     ];
-    let mut env_ptrs = [0u64; ENVIRON.len()];
-    for (i, s) in ENVIRON.iter().enumerate() {
-        let b = s.as_bytes();
-        p -= (b.len() + 1) as u64;
-        core::ptr::copy_nonoverlapping(b.as_ptr(), p as *mut u8, b.len());
-        *((p + b.len() as u64) as *mut u8) = 0;
-        env_ptrs[i] = p;
-    }
+    let env_ptrs: alloc::vec::Vec<u64> = match envp {
+        Some(list) => list.iter().map(|e| push_str(&mut p, e)).collect(),
+        None => ENVIRON.iter().map(|e| push_str(&mut p, e)).collect(),
+    };
 
     // 2. 16 random bytes for AT_RANDOM (std/libc stack-guard + HashMap seed source).
     p -= 16;
@@ -331,27 +324,26 @@ pub unsafe fn build_initial_stack(
         (AT_NULL, 0),
     ];
 
-    // 4. Compute the info-block size (argc + argv[0] + argv NULL + envp NULL + auxv) and align the
-    //    final RSP. Nyx's app `_start` is a plain `extern "C" fn`, so rustc assumes the SysV
-    //    callee-entry convention RSP % 16 == 8 (as if reached by a `call`). We MUST reproduce that
-    //    (the old bare-stack path did, via `& !0xF) - 8`) or every existing no_std app's prologue
-    //    would misalign its SSE spills. argc still sits exactly at RSP; std's naked `_start` reads
+    // 4. Compute the info-block size (argc + argv + NULL + envp + NULL + auxv) and align the final
+    //    RSP. Nyx's app `_start` is a plain `extern "C" fn`, so rustc assumes the SysV callee-entry
+    //    convention RSP % 16 == 8 (as if reached by a `call`). We MUST reproduce that (the old
+    //    bare-stack path did, via `& !0xF) - 8`) or every existing no_std app's prologue would
+    //    misalign its SSE spills. argc still sits exactly at RSP; std's naked `_start` reads
     //    argc/argv/auxv relative to RSP and re-aligns to 16 before calling into Rust.
-    let argc: u64 = if argv1_ptr.is_some() { 2 } else { 1 };
-    let words: u64 = 1               // argc
-        + argc                       // argv[0..argc]
-        + 1                          // argv NULL terminator
-        + ENVIRON.len() as u64       // envp entries
-        + 1                          // envp NULL terminator
-        + (auxv.len() as u64) * 2;   // auxv pairs (incl. AT_NULL pair)
+    let argc = argv_ptrs.len() as u64;
+    let words: u64 = 1                   // argc
+        + argc                           // argv[0..argc]
+        + 1                              // argv NULL terminator
+        + env_ptrs.len() as u64          // envp entries
+        + 1                              // envp NULL terminator
+        + (auxv.len() as u64) * 2;       // auxv pairs (incl. AT_NULL pair)
     let mut sp = p - words * 8;
     sp &= !0xF; // 16-align...
     sp -= 8;    // ...then bias to RSP % 16 == 8 to match the Nyx _start ABI
 
     let mut w = sp as *mut u64;
-    *w = argc; w = w.add(1);         // argc
-    *w = argv0_ptr; w = w.add(1);   // argv[0]
-    if let Some(a) = argv1_ptr { *w = a; w = w.add(1); }  // argv[1]
+    *w = argc; w = w.add(1);
+    for a in argv_ptrs.iter() { *w = *a; w = w.add(1); }
     *w = 0; w = w.add(1);           // argv NULL
     for e in env_ptrs.iter() { *w = *e; w = w.add(1); }
     *w = 0; w = w.add(1);           // envp NULL

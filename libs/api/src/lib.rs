@@ -267,7 +267,11 @@ pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_FORK: u64 = 57;
+/// POSIX `execve(path, argv, envp)`: what musl calls. Nyx apps use [`SYS_EXEC_NATIVE`] below.
 pub const SYS_EXECVE: u64 = 59;
+/// Nyx-native exec: `(path ptr, len, arg ptr, len)`. Until the POSIX split this WAS syscall 59;
+/// [`sys_execve`] and [`sys_execve_arg`] are the wrappers.
+pub const SYS_EXEC_NATIVE: u64 = 579;
 pub const SYS_EXIT: u64 = 60;
 pub const SYS_FUTEX: u64 = 202;
 pub const SYS_CLOCK_GETTIME: u64 = 228;
@@ -335,7 +339,7 @@ pub fn sys_dup2(oldfd: i64, newfd: i64) -> i64 {
 }
 
 pub fn sys_execve(path: &str) -> i64 {
-    syscall(SYS_EXECVE, path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0) as i64
+    syscall(SYS_EXEC_NATIVE, path.as_ptr() as u64, path.len() as u64, 0, 0, 0, 0) as i64
 }
 
 /// `execve` with a single argument — the file the new program should open.
@@ -351,7 +355,7 @@ pub fn sys_execve(path: &str) -> i64 {
 /// there is a caller that needs it.
 pub fn sys_execve_arg(path: &str, arg: &str) -> i64 {
     syscall(
-        SYS_EXECVE,
+        SYS_EXEC_NATIVE,
         path.as_ptr() as u64,
         path.len() as u64,
         arg.as_ptr() as u64,

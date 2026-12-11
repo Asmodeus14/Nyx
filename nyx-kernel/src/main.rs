@@ -493,7 +493,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // B2: hand init a proper SysV entry stack (argc/argv/envp/auxv) so a std runtime can start.
     let stack_top = unsafe {
         // PID 1 takes no argument — nothing launched it.
-        crate::process::build_initial_stack(stack_top, "/mnt/nvme/apps/Init.nyx/run.bin", None, &loaded)
+        crate::process::build_initial_stack(stack_top, &[alloc::string::String::from("/mnt/nvme/apps/Init.nyx/run.bin")], None, &loaded)
     };
 
     crate::acpi::boot_checkpoint("pre-syscalls");

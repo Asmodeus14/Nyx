@@ -93,7 +93,7 @@ authoritative list**; wrappers live in `libs/api`.
 
 ⚠️ `interrupts.rs` compiles with warnings allowed, so a duplicate match arm silently shadows the
 original instead of failing the build. Run `tools/check_dup_syscall_arms.sh` before adding one.
-**501–578 are all taken; the next free native number is 579.**
+**501–579 are all taken; the next free native number is 580.**
 
 > ⚠️ **Known gap:** most arms validate user pointers with `is_valid_user_ptr` / `user_cstr`, but
 > not all — 510, 511, 541, 542 and 558 use user pointers unchecked (as of this audit). There is no
@@ -110,14 +110,14 @@ Enough of Linux's ABI for Rust `std` (via Nyx's PAL) and **musl** to run unmodif
 | Descriptors / IPC | 22 pipe · 293 pipe2 · 32 dup · 33 dup2 · 292 dup3 · 53 socketpair — close-on-exec is tracked per fd (`Process::cloexec`) and applied by execve |
 | Readiness | 7 poll · 23 select — both return `EINTR` when a caught signal arrives |
 | Memory | 9 mmap · 10 mprotect · 11 munmap · 12 brk *(stub)* |
-| Processes / threads | 56 clone · 57 fork · 58 *spawn_thread (Nyx-specific)* · 59 execve · 60 exit · 231 exit_group · 61 wait4 · 39 getpid · 186 gettid · 110 getppid · 157 prctl *(PDEATHSIG, NAME)* · 158 arch_prctl · 218 set_tid_address · 24 sched_yield · 202 futex |
+| Processes / threads | 56 clone · 57 fork · 58 *spawn_thread (Nyx-specific)* · 59 execve *(POSIX: path, argv, envp — Nyx apps use native 579)* · 60 exit · 231 exit_group · 61 wait4 · 39 getpid · 186 gettid · 110 getppid · 157 prctl *(PDEATHSIG, NAME)* · 158 arch_prctl · 218 set_tid_address · 24 sched_yield · 202 futex |
 | Signals | 13 rt_sigaction · 14 rt_sigprocmask · 15 rt_sigreturn · 62 kill · 200 tkill · 234 tgkill · 131 sigaltstack |
 | Time | 35 nanosleep · 228 clock_gettime · 229 clock_getres · 230 clock_nanosleep |
 | Network | 41 socket · 42 connect · 44 sendto · 45 recvfrom |
 | Identity / system | 102 getuid · 104 getgid · 107 geteuid · 108 getegid · 118 getresuid · 120 getresgid *(all 0: one user)* · 63 uname · 97 getrlimit · 302 prlimit64 · 99 sysinfo |
 | Misc | 318 getrandom |
 
-### Nyx native (501–578)
+### Nyx native (501–579)
 
 Names are the `libs/api` wrappers.
 
@@ -140,6 +140,7 @@ Names are the `libs/api` wrappers.
 | 557–565, 568 | ACPI, panel, power | backlight, panel probe/diag, ACPI log / probe / namespace walk, battery, EC dump, `sys_power` (shutdown / restart) |
 | 573–574 | quantum | `sys_quantum_enumerate`, `sys_quantum_info` — see [`quantum/syscalls.md`](quantum/syscalls.md) |
 | 566 | launch | `sys_launch_arg` |
+| 579 | exec | native exec `(path ptr, len, arg ptr, len)` — `sys_execve` / `sys_execve_arg` and the std PAL. Was syscall 59 until 59 became POSIX `execve` |
 
 ## Processes
 
