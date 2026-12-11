@@ -192,10 +192,7 @@ unsafe fn read_user_strv(ptr: u64, budget: &mut usize) -> Result<alloc::vec::Vec
     for i in 0..=EXEC_VECTOR_MAX {
         if i == EXEC_VECTOR_MAX { return Err(E2BIG); } // no NULL terminator within the cap
         let slot = ptr.checked_add((i * 8) as u64).ok_or(EFAULT)?;
-        if !is_valid_user_ptr(slot as *const u8, 8) || !unsafe { crate::memory::user_addr_mapped(slot) } {
-            return Err(EFAULT);
-        }
-        let s_ptr = unsafe { (slot as *const u64).read_volatile() };
+        let s_ptr: u64 = crate::uaccess::read_user(slot).ok_or(EFAULT)?;
         if s_ptr == 0 { break; }
         let s = unsafe { user_cstr_raw(s_ptr) }.ok_or(EFAULT)?;
         let cost = s.len() + 1;
@@ -207,6 +204,12 @@ unsafe fn read_user_strv(ptr: u64, budget: &mut usize) -> Result<alloc::vec::Vec
 }
 
 /// The fields of a user `struct msghdr` that sendmsg/recvmsg use. Read once, validated once.
+///
+/// ★ Every access below goes through `crate::uaccess`, never a raw pointer. `is_valid_user_ptr`
+/// is only a range check, and this kernel lives in the lower half, so it ACCEPTS kernel addresses
+/// (M1-T3's B01/B02). uaccess checks the page tables and recovers from a fault mid-copy, and its
+/// writes break copy-on-write first. A raw kernel write into a just-forked child's stack (a CoW
+/// page) is what made fdpass's fork case fail intermittently.
 struct MsgHdr {
     iov: u64,
     iovlen: usize,
@@ -218,55 +221,45 @@ struct MsgHdr {
 const IOV_MAX: usize = 1024;
 /// SCM_MAX_FD: the most descriptors one SCM_RIGHTS message may carry. Ladybird sends up to 128.
 const SCM_MAX_FD: usize = 253;
+/// The most control bytes one sendmsg may pass (Linux's optmem_max is about 20 KiB). Enough for
+/// SCM_MAX_FD descriptors several times over.
+const CONTROL_MAX: usize = 16 * 1024;
 /// The most bytes one sendmsg copies into a unix queue. Larger is EMSGSIZE rather than a short
 /// write, because the descriptors ride on the first byte and a short write would split a message
 /// from its descriptors. Bounded because the copy lives on the 64 MiB kernel heap.
 const UNIX_SEND_MAX: usize = 4 * 1024 * 1024;
 
-unsafe fn read_msghdr(ptr: u64) -> Result<MsgHdr, i64> {
-    if !is_valid_user_ptr(ptr as *const u8, 56) || !unsafe { crate::memory::user_addr_mapped(ptr) } {
-        return Err(EFAULT);
-    }
-    let p = ptr as *const u8;
-    let m = unsafe {
-        MsgHdr {
-            iov: *(p.add(16) as *const u64),
-            iovlen: *(p.add(24) as *const u64) as usize,
-            control: *(p.add(32) as *const u64),
-            controllen: *(p.add(40) as *const u64) as usize,
-        }
-    };
+fn read_msghdr(ptr: u64) -> Result<MsgHdr, i64> {
+    let raw: [u64; 7] = crate::uaccess::read_user(ptr).ok_or(EFAULT)?;
+    let m = MsgHdr { iov: raw[2], iovlen: raw[3] as usize, control: raw[4], controllen: raw[5] as usize };
     if m.iovlen > IOV_MAX { return Err(EMSGSIZE); }
-    if m.iovlen > 0 && !is_valid_user_ptr(m.iov as *const u8, m.iovlen * 16) { return Err(EFAULT); }
-    if m.controllen > 0 && !is_valid_user_ptr(m.control as *const u8, m.controllen) { return Err(EFAULT); }
     Ok(m)
 }
 
-/// The `i`th iovec `(base, len)`, with its buffer validated.
-unsafe fn read_iov(iov: u64, i: usize) -> Result<(u64, usize), i64> {
-    let e = (iov + (i * 16) as u64) as *const u64;
-    let (base, len) = unsafe { (*e, *e.add(1) as usize) };
-    if len > 0 && !is_valid_user_ptr(base as *const u8, len) { return Err(EFAULT); }
-    Ok((base, len))
+/// The `i`th iovec `(base, len)`. The buffer itself is checked when it is copied.
+fn read_iov(iov: u64, i: usize) -> Result<(u64, usize), i64> {
+    let e: [u64; 2] = crate::uaccess::read_user(iov + (i * 16) as u64).ok_or(EFAULT)?;
+    Ok((e[0], e[1] as usize))
 }
 
-unsafe fn gather_iov(m: &MsgHdr) -> Result<alloc::vec::Vec<u8>, i64> {
+fn gather_iov(m: &MsgHdr) -> Result<alloc::vec::Vec<u8>, i64> {
     let mut out = alloc::vec::Vec::new();
     for i in 0..m.iovlen {
-        let (base, len) = unsafe { read_iov(m.iov, i) }?;
+        let (base, len) = read_iov(m.iov, i)?;
+        if len == 0 { continue; }
         if out.len() + len > UNIX_SEND_MAX { return Err(EMSGSIZE); }
-        out.extend_from_slice(unsafe { core::slice::from_raw_parts(base as *const u8, len) });
+        out.extend_from_slice(&crate::uaccess::user_bytes(base, len).ok_or(EFAULT)?);
     }
     Ok(out)
 }
 
-unsafe fn scatter_iov(m: &MsgHdr, data: &[u8]) -> Result<(), i64> {
+fn scatter_iov(m: &MsgHdr, data: &[u8]) -> Result<(), i64> {
     let mut off = 0;
     for i in 0..m.iovlen {
         if off >= data.len() { break; }
-        let (base, len) = unsafe { read_iov(m.iov, i) }?;
+        let (base, len) = read_iov(m.iov, i)?;
         let n = len.min(data.len() - off);
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr().add(off), base as *mut u8, n); }
+        unsafe { crate::uaccess::copy_to_user(base, data.as_ptr().add(off), n) }.map_err(|_| EFAULT)?;
         off += n;
     }
     Ok(())
@@ -274,31 +267,32 @@ unsafe fn scatter_iov(m: &MsgHdr, data: &[u8]) -> Result<(), i64> {
 
 /// Write back what recvmsg returns in the header: no source address, the control bytes used,
 /// and the flags.
-unsafe fn finish_msghdr(ptr: u64, control_used: usize, flags: u32) {
-    let p = ptr as *mut u8;
-    unsafe {
-        *(p.add(8) as *mut u32) = 0;              // msg_namelen: socketpairs are unnamed
-        *(p.add(40) as *mut u64) = control_used as u64;
-        *(p.add(48) as *mut u32) = flags;
-    }
+fn finish_msghdr(ptr: u64, control_used: usize, flags: u32) -> Result<(), i64> {
+    let ok = crate::uaccess::write_user(ptr + 8, &0u32)         // msg_namelen: socketpairs are unnamed
+        && crate::uaccess::write_user(ptr + 40, &(control_used as u64))
+        && crate::uaccess::write_user(ptr + 48, &flags);
+    if ok { Ok(()) } else { Err(EFAULT) }
 }
 
 /// Every descriptor named in the control buffer's SCM_RIGHTS messages, resolved against the
 /// sender's table. Any bad descriptor fails the whole call (EBADF), so nothing is half-sent.
-unsafe fn scm_rights_from_control(m: &MsgHdr, task: &crate::process::Process)
+fn scm_rights_from_control(m: &MsgHdr, task: &crate::process::Process)
     -> Result<alloc::vec::Vec<FileDescriptor>, i64>
 {
     let mut out = alloc::vec::Vec::new();
+    if m.control == 0 || m.controllen == 0 { return Ok(out); }
+    if m.controllen > CONTROL_MAX { return Err(EINVAL); }
+    // One copy of the whole control buffer, then parse the kernel copy: no double fetch.
+    let c = crate::uaccess::user_bytes(m.control, m.controllen).ok_or(EFAULT)?;
+    let rd_u64 = |o: usize| u64::from_ne_bytes(c[o..o + 8].try_into().unwrap());
+    let rd_i32 = |o: usize| i32::from_ne_bytes(c[o..o + 4].try_into().unwrap());
     let mut off = 0usize;
-    while m.control != 0 && off + 16 <= m.controllen {
-        let c = (m.control + off as u64) as *const u8;
-        let (clen, level, typ) = unsafe {
-            (*(c as *const u64) as usize, *(c.add(8) as *const i32), *(c.add(12) as *const i32))
-        };
-        if clen < 16 || off + clen > m.controllen { return Err(EINVAL); }
+    while off + 16 <= c.len() {
+        let (clen, level, typ) = (rd_u64(off) as usize, rd_i32(off + 8), rd_i32(off + 12));
+        if clen < 16 || off + clen > c.len() { return Err(EINVAL); }
         if level == 1 && typ == 1 { // SOL_SOCKET, SCM_RIGHTS
             for k in 0..(clen - 16) / 4 {
-                let fd = unsafe { *(c.add(16 + 4 * k) as *const i32) };
+                let fd = rd_i32(off + 16 + 4 * k);
                 if fd < 0 || fd as usize >= FD_MAX { return Err(EBADF); }
                 match &task.fd_table[fd as usize] {
                     Some(d) => out.push(d.clone()),
@@ -3961,7 +3955,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // new helper) goes through here as SCM_RIGHTS. Data and descriptors are copied into
             // the kernel in one go, so the peer sees either the whole call or none of it.
             let fd = arg1 as usize;
-            let m = match unsafe { read_msghdr(arg2) } { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
+            let m = match read_msghdr(arg2) { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
             let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
@@ -3970,13 +3964,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             };
             // Descriptors named in SCM_RIGHTS are resolved against the SENDER's table now, so a
             // close() right after sendmsg cannot change what the receiver gets.
-            let fds = match unsafe { scm_rights_from_control(&m, &percpu.scheduler.tasks[curr_idx]) } {
+            let fds = match scm_rights_from_control(&m, &percpu.scheduler.tasks[curr_idx]) {
                 Ok(v) => v,
                 Err(e) => { frame.rax = e as u64; return; }
             };
             match target {
                 FileDescriptor::UnixStream { tx, .. } => {
-                    let data = match unsafe { gather_iov(&m) } { Ok(d) => d, Err(e) => { frame.rax = e as u64; return; } };
+                    let data = match gather_iov(&m) { Ok(d) => d, Err(e) => { frame.rax = e as u64; return; } };
                     if data.is_empty() && !fds.is_empty() { frame.rax = EINVAL as u64; return; }
                     if alloc::sync::Arc::strong_count(&tx) <= 2 {
                         // 2, not 1: `target` is a clone, so our own fd table holds the other count.
@@ -3994,7 +3988,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     drop(target);
                     let mut total: i64 = 0;
                     for i in 0..m.iovlen {
-                        let (base, len) = match unsafe { read_iov(m.iov, i) } { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
+                        let (base, len) = match read_iov(m.iov, i) { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
                         if len == 0 { continue; }
                         let r = sys_write_internal(fd, base as *const u8, len) as i64;
                         if r < 0 { frame.rax = if total > 0 { total as u64 } else { r as u64 }; return; }
@@ -4010,7 +4004,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             const MSG_CTRUNC: u32 = 0x8;
             const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
             let fd = arg1 as usize;
-            let m = match unsafe { read_msghdr(arg2) } { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
+            let m = match read_msghdr(arg2) { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
             let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
@@ -4019,7 +4013,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             };
             let mut capacity = 0usize;
             for i in 0..m.iovlen {
-                match unsafe { read_iov(m.iov, i) } {
+                match read_iov(m.iov, i) {
                     Ok((_, len)) => capacity = capacity.saturating_add(len),
                     Err(e) => { frame.rax = e as u64; return; }
                 }
@@ -4031,12 +4025,22 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         // Same EOF rule as read(): `rx` held by our table and by `target` only
                         // means the peer's end is gone.
                         let eof = alloc::sync::Arc::strong_count(&rx) <= 2;
-                        unsafe { finish_msghdr(arg2, 0, 0); }
-                        frame.rax = if eof { 0 } else { EAGAIN as u64 };
+                        if !eof {
+                            // ★ The header is left UNTOUCHED on failure, as on Linux. Writing
+                            // msg_controllen = 0 here looked harmless, but musl copies the header
+                            // back to the caller even on error, so a reader that polled once too
+                            // early retried with a zero-length control buffer, and the descriptors
+                            // that then arrived were dropped (fdpass's fork case, intermittently:
+                            // it depended on whether the child asked before the parent sent).
+                            frame.rax = EAGAIN as u64;
+                            return;
+                        }
+                        if finish_msghdr(arg2, 0, 0).is_err() { frame.rax = EFAULT as u64; return; }
+                        frame.rax = 0;
                         return;
                     }
                     drop(rx);
-                    if let Err(e) = unsafe { scatter_iov(&m, &data) } { frame.rax = e as u64; return; }
+                    if let Err(e) = scatter_iov(&m, &data) { frame.rax = e as u64; return; }
 
                     let mut flags_out = 0u32;
                     let mut control_used = 0usize;
@@ -4061,34 +4065,41 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         if !leftover.is_empty() { flags_out |= MSG_CTRUNC; }
                         drop(leftover);
                         if !installed.is_empty() {
+                            // Built in kernel memory, then copied out in one uaccess call.
                             let cmsg_len = 16 + 4 * installed.len();
-                            unsafe {
-                                let c = m.control as *mut u8;
-                                *(c as *mut u64) = cmsg_len as u64;
-                                *(c.add(8) as *mut i32) = 1; // SOL_SOCKET
-                                *(c.add(12) as *mut i32) = 1; // SCM_RIGHTS
-                                for (k, v) in installed.iter().enumerate() {
-                                    *(c.add(16 + 4 * k) as *mut i32) = *v;
+                            let mut c = alloc::vec::Vec::with_capacity(cmsg_len);
+                            c.extend_from_slice(&(cmsg_len as u64).to_ne_bytes());
+                            c.extend_from_slice(&1i32.to_ne_bytes()); // SOL_SOCKET
+                            c.extend_from_slice(&1i32.to_ne_bytes()); // SCM_RIGHTS
+                            for v in installed.iter() { c.extend_from_slice(&v.to_ne_bytes()); }
+                            if unsafe { crate::uaccess::copy_to_user(m.control, c.as_ptr(), c.len()) }.is_err() {
+                                // The descriptors are installed but the caller cannot learn their
+                                // numbers: close them again rather than leak them.
+                                for v in installed.iter() {
+                                    task.fd_table[*v as usize] = None;
+                                    task.set_cloexec(*v as usize, false);
                                 }
+                                frame.rax = EFAULT as u64;
+                                return;
                             }
                             control_used = ((cmsg_len + 7) & !7).min(m.controllen);
                         }
                     }
-                    unsafe { finish_msghdr(arg2, control_used, flags_out); }
+                    if finish_msghdr(arg2, control_used, flags_out).is_err() { frame.rax = EFAULT as u64; return; }
                     frame.rax = data.len() as u64;
                 }
                 _ => {
                     drop(target);
                     let mut total: i64 = 0;
                     for i in 0..m.iovlen {
-                        let (base, len) = match unsafe { read_iov(m.iov, i) } { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
+                        let (base, len) = match read_iov(m.iov, i) { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
                         if len == 0 { continue; }
                         let r = sys_read_internal(fd, base as *mut u8, len) as i64;
                         if r < 0 { frame.rax = if total > 0 { total as u64 } else { r as u64 }; return; }
                         total += r;
                         if (r as usize) < len { break; }
                     }
-                    unsafe { finish_msghdr(arg2, 0, 0); }
+                    if finish_msghdr(arg2, 0, 0).is_err() { frame.rax = EFAULT as u64; return; }
                     frame.rax = total as u64;
                 }
             }
@@ -4126,17 +4137,19 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // the ones with a real meaning here are applied.
                 if val == 0 && len > 0 { frame.rax = EFAULT as u64; return; }
                 let int_val = || -> Option<i32> {
-                    if len < 4 || !is_valid_user_ptr(val as *const u8, 4) { return None; }
-                    Some(unsafe { *(val as *const i32) })
+                    if len < 4 { return None; }
+                    crate::uaccess::read_user::<i32>(val)
                 };
                 frame.rax = match (level, name) {
                     (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
-                        if len < 16 || !is_valid_user_ptr(val as *const u8, 16) { EINVAL as u64 } else {
-                            let (sec, usec) = unsafe { (*(val as *const i64), *(val as *const i64).add(1)) };
+                        match (len >= 16).then(|| crate::uaccess::read_user::<[i64; 2]>(val)).flatten() {
+                          None => EINVAL as u64,
+                          Some([sec, usec]) => {
                             let ms = (sec.max(0) as u64) * 1000 + (usec.max(0) as u64) / 1000;
                             // One deadline per socket covers both directions (syscall 549's field).
                             if let Some(m) = &inet { m.lock().timeout_ms = ms; }
                             0
+                          }
                         }
                     }
                     (SOL_SOCKET, 2 | 6 | 7 | 8 | 9 | 13 | 15 | 16) => 0, // REUSEADDR BROADCAST SNDBUF RCVBUF KEEPALIVE LINGER REUSEPORT PASSCRED
@@ -4157,8 +4170,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             }
 
             // getsockopt: every answer here is an int except the timeouts.
-            if !is_valid_user_ptr(len as *const u8, 4) { frame.rax = EFAULT as u64; return; }
-            let room = unsafe { *(len as *const u32) } as usize;
+            let room = match crate::uaccess::read_user::<u32>(len) { Some(r) => r as usize, None => { frame.rax = EFAULT as u64; return; } };
             let answer: i32 = match (level, name) {
                 (SOL_SOCKET, SO_TYPE) => match &target {
                     FileDescriptor::Socket(m) => match m.lock().kind { SocketKind::Tcp(_) => 1, SocketKind::Udp(_) => 2 },
@@ -4190,13 +4202,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 (SOL_SOCKET, SO_ACCEPTCONN) => 0,
                 (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
                     let ms = inet.as_ref().map_or(0, |m| m.lock().timeout_ms);
-                    if room < 16 || !is_valid_user_ptr(val as *const u8, 16) { frame.rax = EINVAL as u64; return; }
-                    unsafe {
-                        *(val as *mut i64) = (ms / 1000) as i64;
-                        *(val as *mut i64).add(1) = ((ms % 1000) * 1000) as i64;
-                        *(len as *mut u32) = 16;
-                    }
-                    frame.rax = 0;
+                    if room < 16 { frame.rax = EINVAL as u64; return; }
+                    let tv = [(ms / 1000) as i64, ((ms % 1000) * 1000) as i64];
+                    let ok = crate::uaccess::write_user(val, &tv) && crate::uaccess::write_user(len, &16u32);
+                    frame.rax = if ok { 0 } else { EFAULT as u64 };
                     return;
                 }
                 (IPPROTO_TCP, TCP_NODELAY) => match tcp_handle {
@@ -4209,9 +4218,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // which process holds the other end after a fork, and a wrong pid is worse.
                 _ => { frame.rax = ENOPROTOOPT as u64; return; }
             };
-            if room < 4 || !is_valid_user_ptr(val as *const u8, 4) { frame.rax = EINVAL as u64; return; }
-            unsafe { *(val as *mut i32) = answer; *(len as *mut u32) = 4; }
-            frame.rax = 0;
+            if room < 4 { frame.rax = EINVAL as u64; return; }
+            let ok = crate::uaccess::write_user(val, &answer) && crate::uaccess::write_user(len, &4u32);
+            frame.rax = if ok { 0 } else { EFAULT as u64 };
         },
 
         51 | 52 => { // SYS_GETSOCKNAME / SYS_GETPEERNAME(fd, *addr, *addrlen)
@@ -4222,8 +4231,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 Some(d) => d.clone(),
                 None => { frame.rax = EBADF as u64; return; }
             };
-            if !is_valid_user_ptr(arg3 as *const u8, 4) { frame.rax = EFAULT as u64; return; }
-            let room = unsafe { *(arg3 as *const u32) } as usize;
+            let room = match crate::uaccess::read_user::<u32>(arg3) { Some(r) => r as usize, None => { frame.rax = EFAULT as u64; return; } };
             // The address is built in a local buffer, then truncated to the caller's room, with
             // the FULL length reported, as POSIX specifies.
             let mut addr = [0u8; 16];
@@ -4262,12 +4270,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 _ => { frame.rax = ENOTSOCK as u64; return; }
             };
             let n = full.min(room);
-            if n > 0 && !is_valid_user_ptr(arg2 as *const u8, n) { frame.rax = EFAULT as u64; return; }
-            unsafe {
-                core::ptr::copy_nonoverlapping(addr.as_ptr(), arg2 as *mut u8, n);
-                *(arg3 as *mut u32) = full as u32;
-            }
-            frame.rax = 0;
+            let ok = unsafe { crate::uaccess::copy_to_user(arg2, addr.as_ptr(), n) }.is_ok()
+                && crate::uaccess::write_user(arg3, &(full as u32));
+            frame.rax = if ok { 0 } else { EFAULT as u64 };
         },
 
         110 => { // SYS_GETPPID
@@ -4292,31 +4297,27 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     frame.rax = 0;
                 }
                 PR_GET_PDEATHSIG => {
-                    let out = arg2 as *mut i32;
-                    if !is_valid_user_ptr(out as *const u8, 4) { frame.rax = EFAULT as u64; return; }
-                    unsafe { *out = percpu.scheduler.tasks[curr_idx].pdeathsig as i32; }
-                    frame.rax = 0;
+                    let v = percpu.scheduler.tasks[curr_idx].pdeathsig as i32;
+                    frame.rax = if crate::uaccess::write_user(arg2, &v) { 0 } else { EFAULT as u64 };
                 }
                 PR_SET_NAME => {
                     // Up to 16 bytes, NUL-terminated; a longer name is silently cut, as on Linux.
-                    let src = arg2 as *const u8;
-                    if !is_valid_user_ptr(src, 1) { frame.rax = EFAULT as u64; return; }
                     let mut name = [0u8; 16];
-                    for (i, slot) in name.iter_mut().enumerate().take(15) {
-                        if !is_valid_user_ptr(unsafe { src.add(i) }, 1) { break; }
-                        let b = unsafe { *src.add(i) };
+                    for i in 0..15 {
+                        let b = match crate::uaccess::read_user::<u8>(arg2 + i as u64) {
+                            Some(b) => b,
+                            None if i == 0 => { frame.rax = EFAULT as u64; return; }
+                            None => break,
+                        };
                         if b == 0 { break; }
-                        *slot = b;
+                        name[i] = b;
                     }
                     percpu.scheduler.tasks[curr_idx].comm = name;
                     frame.rax = 0;
                 }
                 PR_GET_NAME => {
-                    let out = arg2 as *mut u8;
-                    if !is_valid_user_ptr(out, 16) { frame.rax = EFAULT as u64; return; }
                     let name = percpu.scheduler.tasks[curr_idx].comm;
-                    unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), out, 16); }
-                    frame.rax = 0;
+                    frame.rax = if crate::uaccess::write_user(arg2, &name) { 0 } else { EFAULT as u64 };
                 }
                 // Refused, not faked: an option that silently "succeeded" would let a program
                 // believe a security or scheduling property holds when it does not.
@@ -4331,24 +4332,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
         },
 
         118 | 120 => { // SYS_GETRESUID / SYS_GETRESGID(*real, *effective, *saved)
-            for p in [arg1, arg2, arg3] {
-                if !is_valid_user_ptr(p as *const u8, 4) { frame.rax = EFAULT as u64; return; }
-            }
-            unsafe { *(arg1 as *mut u32) = 0; *(arg2 as *mut u32) = 0; *(arg3 as *mut u32) = 0; }
-            frame.rax = 0;
+            let ok = [arg1, arg2, arg3].iter().all(|&p| crate::uaccess::write_user(p, &0u32));
+            frame.rax = if ok { 0 } else { EFAULT as u64 };
         },
 
         63 => { // SYS_UNAME(*utsname) — six 65-byte NUL-terminated fields.
-            let out = arg1 as *mut u8;
-            if !is_valid_user_ptr(out, 6 * 65) { frame.rax = EFAULT as u64; return; }
             let fields: [&[u8]; 6] = [b"Nyx", b"nyx", b"0.1", b"Nyx", b"x86_64", b"(none)"];
-            unsafe {
-                core::ptr::write_bytes(out, 0, 6 * 65);
-                for (i, f) in fields.iter().enumerate() {
-                    core::ptr::copy_nonoverlapping(f.as_ptr(), out.add(i * 65), f.len());
-                }
+            let mut buf = [0u8; 6 * 65];
+            for (i, f) in fields.iter().enumerate() {
+                buf[i * 65..i * 65 + f.len()].copy_from_slice(f);
             }
-            frame.rax = 0;
+            frame.rax = if crate::uaccess::write_user(arg1, &buf) { 0 } else { EFAULT as u64 };
         },
 
         97 | 302 => { // SYS_GETRLIMIT(resource, *old) / SYS_PRLIMIT64(pid, resource, *new, *old)
@@ -4377,22 +4371,22 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 _ => { frame.rax = EINVAL as u64; return; }
             };
             if new_ptr != 0 {
-                if !is_valid_user_ptr(new_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
-                let (nc, nm) = unsafe { (*(new_ptr as *const u64), *(new_ptr as *const u64).add(1)) };
+                let [nc, nm] = match crate::uaccess::read_user::<[u64; 2]>(new_ptr) {
+                    Some(v) => v,
+                    None => { frame.rax = EFAULT as u64; return; }
+                };
                 // Raising past the hard limit is EPERM, as for an unprivileged Linux process.
                 // Lowering is accepted but NOT enforced — there is nothing here to enforce it with.
                 if nc > nm || nm > max { frame.rax = EPERM as u64; return; }
             }
-            if old_ptr != 0 {
-                if !is_valid_user_ptr(old_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
-                unsafe { *(old_ptr as *mut u64) = cur; *(old_ptr as *mut u64).add(1) = max; }
+            if old_ptr != 0 && !crate::uaccess::write_user(old_ptr, &[cur, max]) {
+                frame.rax = EFAULT as u64;
+                return;
             }
             frame.rax = 0;
         },
 
         99 => { // SYS_SYSINFO(*sysinfo) — 112 bytes on x86_64.
-            let out = arg1 as *mut u8;
-            if !is_valid_user_ptr(out, 112) { frame.rax = EFAULT as u64; return; }
             use core::sync::atomic::Ordering::Relaxed;
             let total = crate::memory::FRAMES_TOTAL.load(Relaxed) * 4096;
             let used = crate::memory::FRAMES_USED.load(Relaxed) * 4096;
@@ -4401,28 +4395,24 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 .filter(|t| t.state != crate::scheduler::TaskState::Empty)
                 .count()
                 .min(u16::MAX as usize) as u16;
-            unsafe {
-                core::ptr::write_bytes(out, 0, 112);
-                let w = |off: usize, v: u64| *(out.add(off) as *mut u64) = v;
-                w(0, uptime);
-                // loads[3] stay 0: no load average is tracked, and a made-up one is worse.
-                w(32, total);                       // totalram
-                w(40, total.saturating_sub(used));  // freeram
-                // sharedram, bufferram, swap: none exist.
-                *(out.add(80) as *mut u16) = procs;
-                *(out.add(104) as *mut u32) = 1;    // mem_unit: the sizes above are in bytes
-            }
-            frame.rax = 0;
+            let mut buf = [0u8; 112];
+            let mut w = |off: usize, v: u64| buf[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+            w(0, uptime);
+            // loads[3] stay 0: no load average is tracked, and a made-up one is worse.
+            w(32, total);                       // totalram
+            w(40, total.saturating_sub(used));  // freeram
+            // sharedram, bufferram, swap: none exist.
+            buf[80..82].copy_from_slice(&procs.to_ne_bytes());
+            buf[104..108].copy_from_slice(&1u32.to_ne_bytes()); // mem_unit: the sizes above are bytes
+            frame.rax = if crate::uaccess::write_user(arg1, &buf) { 0 } else { EFAULT as u64 };
         },
 
         229 => { // SYS_CLOCK_GETRES(clockid, *timespec) — what clock_gettime above can resolve.
-            let ts = arg2 as *mut i64;
             if arg2 != 0 {
-                if !is_valid_user_ptr(ts as *const u8, 16) { frame.rax = EFAULT as u64; return; }
                 // CLOCK_REALTIME comes from the RTC, whole seconds; every other clock from the
                 // millisecond uptime counter.
-                let (sec, nsec) = if arg1 == 0 { (1i64, 0i64) } else { (0, 1_000_000) };
-                unsafe { *ts = sec; *ts.add(1) = nsec; }
+                let res: [i64; 2] = if arg1 == 0 { [1, 0] } else { [0, 1_000_000] };
+                if !crate::uaccess::write_user(arg2, &res) { frame.rax = EFAULT as u64; return; }
             }
             frame.rax = 0;
         },

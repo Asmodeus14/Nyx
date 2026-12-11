@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -120,8 +121,15 @@ int main(void) {
             int got[4], n, fl;
             char b[4];
             ssize_t r = recv_fds(sv[1], b, sizeof b, got, 4, &n, &fl, 0);
-            if (r == 1 && n == 1 && write(got[0], "child", 5) == 5) _exit(0);
-            _exit(1);
+            // The exit status says WHICH step failed, so a failure names its cause:
+            //   10+errno recvmsg failed · 5 recvmsg saw EOF · 6 no fd arrived · 7+ wrong count
+            //   80+errno the write through the received fd failed
+            if (r < 0) _exit(10 + (errno & 0x3f));
+            if (r == 0) _exit(5);
+            if (n == 0) _exit(6);
+            if (n != 1) _exit(7);
+            if (write(got[0], "child", 5) != 5) _exit(80 + (errno & 0x3f));
+            _exit(0);
         }
         close(sv[1]);
         // The pipe is made AFTER the fork, so the only way the child can hold it is by being sent it.
@@ -135,6 +143,7 @@ int main(void) {
         int status = 0;
         for (int i = 0; i < 100 && waitpid(c, &status, WNOHANG) == 0; i++) sleep_ms(10);
         check(got == 5 && memcmp(r, "child", 5) == 0, "a pipe created after fork reached the child and it wrote through it");
+        if (got != 5) printf("        child exit status %d (see the codes in the child)\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         close(p[0]); close(sv[0]);
     }
 
@@ -192,6 +201,28 @@ int main(void) {
         close(p[0]); close(p[1]); close(sv[0]); close(sv[1]);
     }
 
+    printf("[a failed recvmsg leaves the header alone]\n");
+    {
+        // Deterministic form of a race found on Nyx: a recvmsg that found nothing (EAGAIN) wrote
+        // msg_controllen = 0 back, musl copies the header back even on error, and the caller's
+        // retry then had no room for the descriptors when they arrived.
+        int sv[2];
+        pair(sv);
+        char ctl[CMSG_SPACE(sizeof(int) * 4)];
+        char b[4];
+        struct iovec iov = { b, sizeof b };
+        struct msghdr m = { 0 };
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = ctl;
+        m.msg_controllen = sizeof ctl;
+        errno = 0;
+        ssize_t r = recvmsg(sv[1], &m, MSG_DONTWAIT);
+        check(r < 0 && errno == EAGAIN, "recvmsg on an empty socket is EAGAIN");
+        check(m.msg_controllen == sizeof ctl, "...and msg_controllen is unchanged, so a retry can still receive fds");
+        close(sv[0]); close(sv[1]);
+    }
+
     printf("[EOF]\n");
     {
         int sv[2], got[2], n, fl;
@@ -242,6 +273,26 @@ int main(void) {
             close(p[0]); close(p[1]);
         }
         if (t >= 0) close(t);
+    }
+
+    printf("[kernel addresses are refused]\n");
+    {
+        // 0x200000 is where Nyx's kernel image lives (and is unmapped user space on Linux). A range
+        // check alone accepts it, since this kernel is in the lower half: the M1-T3 hole.
+        void *kernel = (void *)0x200000;
+        int sv[2];
+        pair(sv);
+        // Raw syscalls: musl's recvmsg/sendmsg wrappers copy the msghdr in USER space first (to
+        // clear its padding), so through them the probe itself would fault before the kernel saw
+        // the pointer.
+        errno = 0;
+        check(syscall(SYS_recvmsg, sv[0], kernel, MSG_DONTWAIT) < 0 && errno == EFAULT, "recvmsg with a msghdr in kernel memory is EFAULT");
+        errno = 0;
+        check(syscall(SYS_sendmsg, sv[0], kernel, 0) < 0 && errno == EFAULT, "sendmsg with a msghdr in kernel memory is EFAULT");
+        socklen_t l = 4;
+        errno = 0;
+        check(getsockopt(sv[0], SOL_SOCKET, SO_TYPE, kernel, &l) < 0 && errno == EFAULT, "getsockopt writing into kernel memory is EFAULT");
+        close(sv[0]); close(sv[1]);
     }
 
     printf("fdpass: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
