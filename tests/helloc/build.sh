@@ -106,18 +106,21 @@ build_libcxx() {  # $1 = output name, $2 = source, $3... = extra linker flags
   #
   # Link order: libc++ -> libc++abi -> libunwind -> libc, each depending rightwards.
   local prefix="${NYX_CXX_PREFIX:-$HOME/nyx-cxx}"
+  # The compiler must match the libc++ it links (see Build-libcxx.sh's version pin): clang 18 for
+  # ~/nyx-cxx, clang 21 for ~/nyx-cxx-21 (NYX_CLANG=$HOME/llvm-21/bin/clang).
+  local cc="${NYX_CLANG:-clang}"
   if [ ! -f "$prefix/lib/libc++.a" ]; then
     echo "[helloc] SKIP $out — libc++ not built (run ./Build-libcxx.sh)" >&2
     return 0
   fi
   # Compiled separately rather than passed inline: -std=c++20 applies to the whole command line,
   # and clang rejects it outright for a C input ("invalid argument '-std=c++20' not allowed with 'C'").
-  clang -c -nostdinc -O2 -isystem "$(clang -print-resource-dir)/include" \
+  "$cc" -c -nostdinc -O2 -isystem "$("$cc" -print-resource-dir)/include" \
     "$OUT/nostdlib_rt.c" -o "$OUT/nostdlib_rt.o"
-  clang++ -static -nostdinc -nostdinc++ -nostdlib -Wl,--eh-frame-hdr \
+  "${cc}++" -static -nostdinc -nostdinc++ -nostdlib -Wl,--eh-frame-hdr \
     -fno-stack-protector -O2 -std=c++20 \
     -isystem "$prefix/include/c++/v1" \
-    -isystem "$(clang -print-resource-dir)/include" \
+    -isystem "$("$cc" -print-resource-dir)/include" \
     -isystem "$M/include" \
     -isystem "$M/obj/include" \
     -isystem "$M/arch/x86_64" \

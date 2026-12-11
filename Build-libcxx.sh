@@ -24,15 +24,22 @@ set -e
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 M="$ROOT/vendor/musl"
 SRC="${LLVM_SRC:-$HOME/llvm-src}"
-B="$HOME/libcxx-build"
-PREFIX="$HOME/nyx-cxx"
+# Overridable so a second toolchain can be built BESIDE the working one instead of over it (this
+# script deletes $PREFIX first). Defaults are the clang 18.1.3 build the gates use today. For the
+# clang 21 build Ladybird needs:
+#   NYX_CLANG=$HOME/llvm-21/bin/clang LLVM_SRC=$HOME/llvm-src-21 \
+#   NYX_CXX_PREFIX=$HOME/nyx-cxx-21 NYX_CXX_BUILD=$HOME/libcxx-build-21 ./Build-libcxx.sh
+CC_BIN="${NYX_CLANG:-clang}"
+CXX_BIN="${CC_BIN}++"
+B="${NYX_CXX_BUILD:-$HOME/libcxx-build}"
+PREFIX="${NYX_CXX_PREFIX:-$HOME/nyx-cxx}"
 
 [ -f "$M/lib/libc.a" ] || { echo "[libcxx] musl libc.a missing — run ./Build-musl.sh" >&2; exit 1; }
 [ -d "$SRC/libcxx" ]   || { echo "[libcxx] LLVM runtimes source missing at $SRC" >&2; exit 1; }
 
 # clang's own resource headers (stddef.h, stdarg.h, ...). -nostdinc drops these too, and musl's
 # headers depend on them, so they go back FIRST -- the same ordering rule as tests/helloc/build.sh.
-CLANGINC="$(clang -print-resource-dir)/include"
+CLANGINC="$($CC_BIN -print-resource-dir)/include"
 
 # ── Kernel UAPI headers ──────────────────────────────────────────────────────────────────────
 # libc++ includes <linux/futex.h> (atomic.cpp) and <linux/random.h> (random.cpp). musl does not
@@ -66,8 +73,8 @@ rm -rf "$B" "$PREFIX"
 cmake -G Ninja -S "$SRC/runtimes" -B "$B" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-  -DCMAKE_C_COMPILER=clang \
-  -DCMAKE_CXX_COMPILER=clang++ \
+  -DCMAKE_C_COMPILER="$CC_BIN" \
+  -DCMAKE_CXX_COMPILER="$CXX_BIN" \
   -DCMAKE_C_FLAGS="$MUSL_INC" \
   -DCMAKE_CXX_FLAGS="$MUSL_INC" \
   -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi;libunwind" \
