@@ -1168,6 +1168,17 @@ fn for_each_live_task(mut f: impl FnMut(&mut crate::process::Process)) {
                         f(t);
                     }
                 }
+                // ★ And the INBOX. `place_task` hands a new task to a less busy core through its
+                // inbox, where it waits until that core's next tick adopts it. A scan of `tasks`
+                // alone cannot see it, so a thread created a moment ago looked nonexistent: a
+                // main thread that called pthread_exit right after pthread_create believed it was
+                // the LAST thread, tore down the address space under the new one, and was reaped
+                // at once (the intermittent B14 hang, found by tests/helloc/threadgrp.c).
+                for t in core.scheduler.inbox.lock().iter_mut() {
+                    if t.state != crate::scheduler::TaskState::Empty {
+                        f(t);
+                    }
+                }
             }
         }
     }
@@ -1192,12 +1203,59 @@ fn post_parent_death_signals(parent_pid: u64) {
     });
 }
 
+/// Take a whole thread group down: record `code` as the group's exit status on every member
+/// (unless one is already recorded), post SIGKILL to every member except `me`, and wake any that
+/// are blocked so they notice. Each then dies on its next return from the kernel, through the
+/// ordinary exit path.
+///
+/// ⚠️ A member blocked in a wait that does not check for signals (a long nanosleep, say) dies
+/// when that wait ends, not at once. One spinning in user code without ever making a syscall is
+/// not reached at all: signals are only delivered on syscall return.
+fn start_group_exit(tgid: u64, me: u64, code: i64) {
+    let sigkill = 1u64 << (9 - 1);
+    for_each_live_task(|t| {
+        if t.tgid != tgid { return; }
+        if t.state == crate::scheduler::TaskState::Zombie {
+            // The group's main thread may already be a zombie (it left with pthread_exit). Its
+            // status is the PROCESS's status, and exit_group's code is what that must be.
+            if t.pid == tgid && t.group_exit_code.is_none() {
+                t.group_exit_code = Some(code);
+                t.exit_code = code;
+            }
+            return;
+        }
+        if t.group_exit_code.is_none() { t.group_exit_code = Some(code); }
+        if t.pid != me {
+            t.sigpending |= sigkill;
+            if t.state == crate::scheduler::TaskState::Blocked {
+                t.wake_tsc = 0;
+                t.state = crate::scheduler::TaskState::Ready;
+            }
+        }
+    });
+}
+
+/// Are any OTHER members of this thread group still running (not exited, not reaped)?
+fn group_has_other_live(tgid: u64, me: u64) -> bool {
+    let mut alive = false;
+    for_each_live_task(|t| {
+        if t.tgid == tgid && t.pid != me && t.state != crate::scheduler::TaskState::Zombie {
+            alive = true;
+        }
+    });
+    alive
+}
+
 fn terminate_current_user_process() -> ! {
     if GsBase::read().as_u64() != 0 {
         let percpu = crate::percpu::current();
         let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
         if curr_idx < percpu.scheduler.tasks.len() {
             let dying_pid = percpu.scheduler.tasks[curr_idx].pid;
+            let tgid = percpu.scheduler.tasks[curr_idx].tgid;
+            // B4: a fault kills the PROCESS, every thread of it. The status stays 0, which is what
+            // the kill path has always reported (tests/boundary relies on it).
+            start_group_exit(tgid, dying_pid, 0);
             post_parent_death_signals(dying_pid);
             let task = &mut percpu.scheduler.tasks[curr_idx];
             // Collect first, free once the fd table is clear — the free path must not run while a
@@ -1214,7 +1272,12 @@ fn terminate_current_user_process() -> ! {
             }
             task.cloexec = [0; 4];
             crate::memory::clear_user_address_space(task.cr3);
-            task.state = crate::scheduler::TaskState::Zombie;
+            // Only the main thread is reported to the parent; another thread's slot is just freed.
+            task.state = if task.pid == task.tgid {
+                crate::scheduler::TaskState::Zombie
+            } else {
+                crate::scheduler::TaskState::Empty
+            };
             for (stack, gen, kind) in doomed_sockets {
                 destroy_socket(stack, gen, kind);
             }
@@ -2308,15 +2371,28 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let target = arg1;
             let sig = arg2 as usize;
             if sig > 64 { frame.rax = EINVAL as u64; return; }
-            let mut found = false;
+            // B4: kill() targets a PROCESS, i.e. a thread group, and the signal goes to ONE live
+            // member of it: the main thread if it is still running, else any other. Posting it to
+            // every member would run a handler once per thread.
+            let mut chosen: Option<u64> = None;
             for_each_live_task(|t| {
-                if t.pid == target {
-                    found = true;
-                    // sig 0 is the existence probe: report whether the target is there, send nothing.
-                    if sig != 0 { t.sigpending |= 1u64 << (sig - 1); }
+                if t.tgid == target && t.state != crate::scheduler::TaskState::Zombie
+                    && (chosen.is_none() || t.pid == target)
+                {
+                    chosen = Some(t.pid);
                 }
             });
-            frame.rax = if found { 0 } else { ESRCH as u64 };
+            // A bare tid still works, as it did before thread groups existed.
+            if chosen.is_none() {
+                for_each_live_task(|t| if t.pid == target { chosen = Some(t.pid) });
+            }
+            if let Some(victim) = chosen {
+                // sig 0 is the existence probe: report whether the target is there, send nothing.
+                if sig != 0 {
+                    for_each_live_task(|t| if t.pid == victim { t.sigpending |= 1u64 << (sig - 1) });
+                }
+            }
+            frame.rax = if chosen.is_some() { 0 } else { ESRCH as u64 };
         },
 
         200 | 234 => { // SYS_TKILL(tid, sig) / SYS_TGKILL(tgid, tid, sig)
@@ -3089,7 +3165,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
             {
                 let parent = &percpu.scheduler.tasks[curr_idx];
-                thread.parent_pid = Some(parent.pid);
+                // B4: the thread joins its creator's group, and its parent is the PROCESS's parent
+                // (getppid is the same in every thread, as on Linux).
+                thread.tgid = parent.tgid;
+                thread.parent_pid = parent.parent_pid;
                 thread.mmap_bump = parent.mmap_bump;
                 thread.cwd = parent.cwd.clone();
                 // A thread is the same program, so it was launched with the same argument.
@@ -3187,7 +3266,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
             {
                 let parent = &percpu.scheduler.tasks[curr_idx];
-                child.parent_pid = Some(parent.pid);
+                // The forking PROCESS (its tgid), not the forking thread: getppid in the child must
+                // equal getpid in the parent whichever thread forked, and any thread may wait4 it.
+                child.parent_pid = Some(parent.tgid);
                 child.mmap_bump = parent.mmap_bump;
                 // cwd is inherited, not reset — a child that silently starts at / would resolve
                 // every relative path somewhere its parent never intended.
@@ -3312,7 +3393,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             
             {
                 let parent = &percpu.scheduler.tasks[curr_idx];
-                thread.parent_pid = Some(parent.pid);
+                thread.tgid = parent.tgid;
+                thread.parent_pid = parent.parent_pid;
                 thread.mmap_bump = parent.mmap_bump;
 
                 // Share the File Descriptors (Sockets)
@@ -3616,9 +3698,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // 0. DISABLE INTERRUPTS to prevent getting buried alive!
             x86_64::instructions::interrupts::disable();
 
-            let exit_code = arg1 as i64;
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             let dying_pid = percpu.scheduler.tasks[curr_idx].pid;
+            let my_tgid = percpu.scheduler.tasks[curr_idx].tgid;
+            // B4: exit_group (and a fatal signal, which re-enters as exit_group) ends EVERY thread.
+            // Plain exit ends only this one.
+            if id == 231 { start_group_exit(my_tgid, dying_pid, arg1 as i64); }
+            // A group already exiting reports the status its exit_group chose, not this thread's
+            // (which, for a sibling taken down by the SIGKILL, would be 128+9).
+            let exit_code = percpu.scheduler.tasks[curr_idx].group_exit_code.unwrap_or(arg1 as i64);
             post_parent_death_signals(dying_pid);
             let task = &mut percpu.scheduler.tasks[curr_idx];
 
@@ -3649,23 +3737,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // B-β.2a: threads share `cr3`. Count OTHER live tasks in this address space across all
             // cores; if any exist, this is a *thread* exit — we must NOT shred the shared user memory
             // (that would kill the siblings). Only the sole owner of the cr3 tears the memory down.
-            let mut siblings_alive = false;
-            unsafe {
-                let active = crate::smp::ACTIVE_CORES.load(core::sync::atomic::Ordering::SeqCst);
-                if let Some(cores) = &mut crate::percpu::PER_CPU {
-                    'scan: for i in 0..active {
-                        for t in cores[i].scheduler.tasks.iter() {
-                            if t.pid != my_pid
-                                && t.cr3 == my_cr3
-                                && t.state != crate::scheduler::TaskState::Empty
-                                && t.state != crate::scheduler::TaskState::Zombie {
-                                siblings_alive = true;
-                                break 'scan;
-                            }
-                        }
-                    }
-                }
-            }
+            //
+            // B4: "siblings" are the other live members of this thread group. Threads share cr3
+            // exactly when they share a group, so this is the same set the cr3 scan found, named
+            // by what it means.
+            let siblings_alive = group_has_other_live(my_tgid, my_pid);
+            let is_main = my_pid == my_tgid;
 
             let task = &mut percpu.scheduler.tasks[curr_idx];
             if siblings_alive {
@@ -3698,13 +3775,28 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
 
                 let task = &mut percpu.scheduler.tasks[curr_idx];
-                task.state = crate::scheduler::TaskState::Empty;
+                // ★ B4: the MAIN thread exiting while others still run must stay visible to the
+                // parent as a zombie (the memory is left alone; the last thread out tears it down).
+                // It used to free its slot like any thread, so the process simply vanished and the
+                // parent's wait4 waited forever: the intermittent B14 selftest hang, whenever the
+                // main thread finished before its worker noticed it should stop.
+                task.state = if is_main {
+                    crate::scheduler::TaskState::Zombie
+                } else {
+                    crate::scheduler::TaskState::Empty
+                };
             } else {
-                // 2b. Sole owner: shred ONLY the user memory tables securely.
+                // 2b. Last thread of the process: shred ONLY the user memory tables securely.
                 // DO NOT swap CR3 to KERNEL_CR3, or the CPU will instantly Triple Fault using the stack!
                 crate::memory::clear_user_address_space(my_cr3);
-                // 3. Mark as Zombie at the VERY END, once all locks are released, for the parent's wait4.
-                task.state = crate::scheduler::TaskState::Zombie;
+                // 3. The main thread becomes the parent's zombie. A non-main thread that happens to
+                // exit last just frees its slot: the main thread is already a zombie, and wait4
+                // reaps it now that nothing of the group is running.
+                task.state = if is_main {
+                    crate::scheduler::TaskState::Zombie
+                } else {
+                    crate::scheduler::TaskState::Empty
+                };
             }
 
             // 4. Re-enable interrupts and wait for the scheduler to context-switch away natively
@@ -4614,9 +4706,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rax = if ok { 0 } else { EBADF as u64 };
         },
 
-        39 | 186 => { // SYS_GETPID / SYS_GETTID (threads carry their own pid here).
+        39 | 186 => { // SYS_GETPID / SYS_GETTID
+            // B4: a process is a thread GROUP. getpid names the group (the same in every thread),
+            // gettid names this thread. They used to be the same number, so every thread of a
+            // process reported a different "process id".
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
-            frame.rax = percpu.scheduler.tasks[curr_idx].pid;
+            let t = &percpu.scheduler.tasks[curr_idx];
+            frame.rax = if id == 39 { t.tgid } else { t.pid };
         },
 
         228 => { // SYS_CLOCK_GETTIME(clockid, *timespec{tv_sec:i64, tv_nsec:i64})
@@ -4766,20 +4862,42 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let wstatus = arg2 as *mut i32;
             let options = arg3;
 
+            // B4: children belong to the PROCESS (fork records the parent's tgid), so any thread may
+            // wait for them.
             let my_pid = {
                 let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
-                percpu.scheduler.tasks[curr_idx].pid
+                percpu.scheduler.tasks[curr_idx].tgid
             };
 
             // Scan all cores for a matching Zombie child; capture + tombstone it (state=Empty).
+            // ★ A zombie main thread whose other threads are still running is not reapable yet:
+            // the process has not finished. It becomes reapable when the last of them exits.
             let reap = |wpid: i64, parent: u64| -> Option<(u64, i64)> {
                 unsafe {
                     let active = crate::smp::ACTIVE_CORES.load(core::sync::atomic::Ordering::SeqCst);
                     if let Some(cores) = &mut crate::percpu::PER_CPU {
+                        let mut running_groups: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+                        for i in 0..active {
+                            for t in cores[i].scheduler.tasks.iter() {
+                                if t.state != crate::scheduler::TaskState::Empty
+                                    && t.state != crate::scheduler::TaskState::Zombie
+                                {
+                                    running_groups.push(t.tgid);
+                                }
+                            }
+                            // A thread still waiting in an inbox is running as far as its process
+                            // is concerned (see for_each_live_task).
+                            for t in cores[i].scheduler.inbox.lock().iter() {
+                                if t.state != crate::scheduler::TaskState::Empty {
+                                    running_groups.push(t.tgid);
+                                }
+                            }
+                        }
                         for i in 0..active {
                             for task in cores[i].scheduler.tasks.iter_mut() {
                                 if task.state == crate::scheduler::TaskState::Zombie
                                     && task.parent_pid == Some(parent)
+                                    && !running_groups.contains(&task.pid)
                                     && (wpid == -1 || task.pid as i64 == wpid) {
                                     let out = (task.pid, task.exit_code);
                                     task.state = crate::scheduler::TaskState::Empty; // reaped tombstone

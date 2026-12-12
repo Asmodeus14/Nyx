@@ -381,6 +381,14 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 pub struct Process {
     pub pid: u64,
     pub parent_pid: Option<u64>,
+    /// Thread-group id: the pid of the group's first task (its "main thread"). Equal to `pid` for
+    /// an ordinary process; a thread made by clone/spawn_thread inherits its creator's. This is
+    /// what getpid returns, what kill(pid) targets, and what a child's parent_pid names.
+    pub tgid: u64,
+    /// Set on every member when the group is exiting as a whole (exit_group, a fatal signal, a
+    /// fault). Each member then reports THIS code rather than its own: the SIGKILL that takes the
+    /// siblings down must not overwrite the status the caller of exit_group chose.
+    pub group_exit_code: Option<i64>,
     pub cr3: PhysAddr,               
     pub saved_rsp: u64,              
     pub kernel_stack_top: u64,       
@@ -518,6 +526,8 @@ impl Process {
 
         Ok(Process {
             pid,
+            tgid: pid,
+            group_exit_code: None,
             parent_pid: None,
             cr3: pml4_frame.start_address(),
             saved_rsp: kernel_stack, 
@@ -557,6 +567,8 @@ impl Process {
 
         Ok(Process {
             pid,
+            tgid: pid,
+            group_exit_code: None,
             parent_pid: None,
             cr3: parent_cr3,
             saved_rsp: kernel_stack,
@@ -606,6 +618,8 @@ impl Process {
 
         Ok(Process {
             pid,
+            tgid: pid,
+            group_exit_code: None,
             parent_pid: None,
             cr3: pml4_frame.start_address(),
             saved_rsp: kernel_stack,
