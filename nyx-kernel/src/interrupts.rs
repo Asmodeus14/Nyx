@@ -295,8 +295,8 @@ fn scm_rights_from_control(m: &MsgHdr, task: &crate::process::Process)
             for k in 0..(clen - 16) / 4 {
                 let fd = rd_i32(off + 16 + 4 * k);
                 if fd < 0 || fd as usize >= FD_MAX { return Err(EBADF); }
-                match &task.fd_table[fd as usize] {
-                    Some(d) => out.push(d.clone()),
+                match fd_snapshot(task, fd as usize) {
+                    Some(d) => out.push(d),
                     None => return Err(EBADF),
                 }
                 if out.len() > SCM_MAX_FD { return Err(EINVAL); }
@@ -333,7 +333,7 @@ unsafe fn resolve_at(dirfd: i64, raw: &str) -> Option<alloc::string::String> {
     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
     if curr_idx >= percpu.scheduler.tasks.len() { return None; }
     if dirfd < 0 || dirfd as usize >= FD_MAX { return None; }
-    let dir = match &percpu.scheduler.tasks[curr_idx].fd_table[dirfd as usize] {
+    let dir = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (dirfd as usize) as usize) {
         Some(FileDescriptor::File(f)) => f.path.clone(),
         _ => return None, // a pipe or socket is not a directory
     };
@@ -619,6 +619,47 @@ const POLL_MAX: usize = 64;
 /// was itself a reference and `strong_count` could never reach 1. Pipe HUP was silently
 /// unreachable. Taking a short borrow and keeping only the resulting tuple satisfies both: the
 /// borrow ends before any yield, and no reference outlives it.
+/// Clone slot `fd` out of a task's (shared) descriptor table under a short lock. B4 step 2.
+///
+/// The default way to READ a descriptor: the lock is released before this returns, so the caller
+/// may yield, block, take the VFS lock or touch user memory with nothing held. The one cost is an
+/// extra `Arc` reference for as long as the caller keeps the clone — a body that decides liveness
+/// from `Arc::strong_count` has to count it (see the `<= 2` tests in the read/write paths).
+/// Out-of-range is `None`, the same as an empty slot.
+fn fd_snapshot(task: &crate::process::Process, fd: usize) -> Option<FileDescriptor> {
+    if fd >= FD_MAX { return None; }
+    task.fd_table.lock()[fd].clone()
+}
+
+/// Drop this task's share of its process's descriptor table, returning the sockets the caller must
+/// destroy (after every borrow of the task has ended — `destroy_socket` may yield).
+///
+/// Threads share one table, so a thread that exits must NOT close anything its siblings still use.
+/// `Arc::into_inner` hands the table to exactly one caller — the last holder — atomically, so two
+/// siblings exiting at once on two cores cannot both decide "not last" and leak every socket.
+/// The task keeps a fresh empty table so nothing can index a dead task's slot and panic.
+fn release_fd_table(
+    task: &mut crate::process::Process,
+) -> alloc::vec::Vec<(crate::drivers::net::NetStack, u64, SocketKind)> {
+    use crate::process::{FdLock, FdTable};
+    let mine = core::mem::replace(
+        &mut task.fd_table,
+        alloc::sync::Arc::new(FdLock::new(FdTable::new())),
+    );
+    let mut doomed = alloc::vec::Vec::new();
+    if let Some(lock) = alloc::sync::Arc::into_inner(mine) {
+        for d in lock.into_inner().fds.into_iter().flatten() {
+            if let FileDescriptor::Socket(m) = &d {
+                if alloc::sync::Arc::strong_count(m) == 1 {
+                    let s = m.lock();
+                    doomed.push((s.stack, s.gen, s.kind.clone()));
+                }
+            }
+        }
+    }
+    doomed
+}
+
 unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) {
     // Pass 1: find which stacks back these descriptors. `poll_stack` has to run BEFORE readiness is
     // sampled, and exactly once per pass — never per fd.
@@ -630,10 +671,12 @@ unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) 
             for o in out.iter_mut() { *o = None; }
             return;
         }
-        let table = &percpu.scheduler.tasks[curr_idx].fd_table;
+        // A real borrow under the guard, not a snapshot: see property 2 above. Dropped at the end
+        // of this block, before poll_stack.
+        let table = percpu.scheduler.tasks[curr_idx].fd_table.lock();
         for &fd in fds {
             if fd < 0 { continue; }
-            if let Some(Some(FileDescriptor::Socket(m))) = table.get(fd as usize) {
+            if let Some(Some(FileDescriptor::Socket(m))) = table.fds.get(fd as usize) {
                 match m.lock().stack {
                     crate::drivers::net::NetStack::Wired => wired = true,
                     crate::drivers::net::NetStack::Wifi => wifi = true,
@@ -651,12 +694,12 @@ unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) 
         for o in out.iter_mut() { *o = None; }
         return;
     }
-    let table = &percpu.scheduler.tasks[curr_idx].fd_table;
+    let table = percpu.scheduler.tasks[curr_idx].fd_table.lock();
     for (i, &fd) in fds.iter().enumerate() {
         out[i] = if fd < 0 {
             None
         } else {
-            match table.get(fd as usize) {
+            match table.fds.get(fd as usize) {
                 Some(Some(d)) => Some(fd_readiness(d)),
                 _ => None,
             }
@@ -1258,19 +1301,9 @@ fn terminate_current_user_process() -> ! {
             start_group_exit(tgid, dying_pid, 0);
             post_parent_death_signals(dying_pid);
             let task = &mut percpu.scheduler.tasks[curr_idx];
-            // Collect first, free once the fd table is clear — the free path must not run while a
-            // borrow of `task` is live (see destroy_socket).
-            let mut doomed_sockets = alloc::vec::Vec::new();
-            for i in 0..FD_MAX {
-                if let Some(crate::scheduler::FileDescriptor::Socket(sock_mtx)) = &task.fd_table[i] {
-                    if alloc::sync::Arc::strong_count(sock_mtx) == 1 {
-                        let s = sock_mtx.lock();
-                        doomed_sockets.push((s.stack, s.gen, s.kind.clone()));
-                    }
-                }
-                task.fd_table[i] = None;
-            }
-            task.cloexec = [0; 4];
+            // Collect first, free once the borrow of `task` has ended (see destroy_socket). Only the
+            // last thread holding the shared table closes anything (see release_fd_table).
+            let doomed_sockets = release_fd_table(task);
             crate::memory::clear_user_address_space(task.cr3);
             // Only the main thread is reported to the parent; another thread's slot is just freed.
             task.state = if task.pid == task.tgid {
@@ -2098,15 +2131,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     
                     let task = &mut percpu.scheduler.tasks[curr_idx];
                     let mut allocated_fd = -1isize;
-                    for i in 3..FD_MAX {
-                        if task.fd_table[i].is_none() {
-                            task.fd_table[i] = Some(crate::scheduler::FileDescriptor::File(
-                                alloc::sync::Arc::new(crate::vfs::OpenFile::new(vnode))
-                            ));
-                            allocated_fd = i as isize;
-                            break;
-                        }
+                    // One guard across find-and-fill: two threads must never get the same slot.
+                    let mut t = task.fd_table.lock();
+                    if let Some(i) = t.free_slot(3) {
+                        t[i] = Some(crate::scheduler::FileDescriptor::File(
+                            alloc::sync::Arc::new(crate::vfs::OpenFile::new(vnode))
+                        ));
+                        allocated_fd = i as isize;
                     }
+                    drop(t);
                     frame.rax = allocated_fd as u64; 
                 } else { frame.rax = EBADF as u64; } 
             } else { frame.rax = EINVAL as u64; }
@@ -2122,15 +2155,24 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // Snapshot, clear the slot, THEN destroy — destroy_socket may yield (see its note).
                 // The strong_count test matches the exit path: a socket still reachable through a
                 // dup2'd or inherited fd must not be RST out from under the other holder.
-                let doomed = match &task.fd_table[arg1 as usize] {
-                    Some(FileDescriptor::Socket(m)) if alloc::sync::Arc::strong_count(m) == 1 => {
-                        let s = m.lock();
-                        Some((s.stack, s.gen, s.kind.clone()))
-                    }
-                    _ => None,
+                //
+                // B4: one guard across test-and-clear, and the descriptor itself is dropped after
+                // the guard. Known gap: a socket another THREAD is blocked on holds an extra
+                // reference, so closing it here does not RST it and its stack handle is not freed.
+                let (doomed, old) = {
+                    let mut t = task.fd_table.lock();
+                    let doomed = match &t[arg1 as usize] {
+                        Some(FileDescriptor::Socket(m)) if alloc::sync::Arc::strong_count(m) == 1 => {
+                            let s = m.lock();
+                            Some((s.stack, s.gen, s.kind.clone()))
+                        }
+                        _ => None,
+                    };
+                    let old = t[arg1 as usize].take();
+                    t.set_cloexec(arg1 as usize, false);
+                    (doomed, old)
                 };
-                task.fd_table[arg1 as usize] = None;
-                task.set_cloexec(arg1 as usize, false);
+                drop(old);
                 if let Some((stack, gen, kind)) = doomed { destroy_socket(stack, gen, kind); }
             }
             frame.rax = 0;
@@ -2186,7 +2228,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 let exec = prot & PROT_EXEC != 0;
                 if fd < 0 || fd >= FD_MAX as isize { frame.rax = EBADF as u64; return; }
                 if offset & 0xFFF != 0 { frame.rax = EINVAL as u64; return; }
-                let target = match &task.fd_table[fd as usize] {
+                let target = match &fd_snapshot(task, (fd as usize) as usize) {
                     Some(d) => d.clone(),
                     None => { frame.rax = EBADF as u64; return; }
                 };
@@ -2430,7 +2472,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
             
             if arg1 < FD_MAX as u64 {
-                if let Some(FileDescriptor::File(open_file)) = &task.fd_table[arg1 as usize] {
+                let ioctl_file = match fd_snapshot(task, arg1 as usize) {
+                    Some(FileDescriptor::File(f)) => Some(f),
+                    _ => None,
+                };
+                if let Some(open_file) = ioctl_file {
                     match open_file.ioctl(arg2 as usize, arg3 as usize) {
                         Ok(res) => frame.rax = res as u64,
                         Err(e) => frame.rax = e as u64,
@@ -2475,7 +2521,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             // Clone the Arc out before touching the VFS: the same rule fstat documents, since the
             // VFS takes the mount lock and the scheduler's task Vec can move under a live borrow.
-            let file = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let file = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(FileDescriptor::File(f)) => f.clone(),
                 Some(FileDescriptor::MemFd(m)) => {
                     let m = m.clone();
@@ -2600,23 +2646,26 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             let task = &mut percpu.scheduler.tasks[curr_idx];
 
+            // One guard across find-and-fill: two threads must never get the same slots.
+            let mut t = task.fd_table.lock();
             let (mut fd0, mut fd1) = (-1i32, -1i32);
             for i in 3..FD_MAX {
-                if task.fd_table[i].is_none() {
+                if t[i].is_none() {
                     if fd0 == -1 { fd0 = i as i32; } else { fd1 = i as i32; break; }
                 }
             }
-            if fd0 == -1 || fd1 == -1 { frame.rax = EMFILE as u64; return; }
+            if fd0 == -1 || fd1 == -1 { drop(t); frame.rax = EMFILE as u64; return; }
 
             // ★ The SWAP is the connection: what one end writes, the other reads.
-            task.fd_table[fd0 as usize] = Some(FileDescriptor::UnixStream {
+            t[fd0 as usize] = Some(FileDescriptor::UnixStream {
                 rx: q_a.clone(), tx: q_b.clone(),
             });
-            task.fd_table[fd1 as usize] = Some(FileDescriptor::UnixStream {
+            t[fd1 as usize] = Some(FileDescriptor::UnixStream {
                 rx: q_b, tx: q_a,
             });
-            task.set_cloexec(fd0 as usize, cloexec);
-            task.set_cloexec(fd1 as usize, cloexec);
+            t.set_cloexec(fd0 as usize, cloexec);
+            t.set_cloexec(fd1 as usize, cloexec);
+            drop(t);
             unsafe { *sv.add(0) = fd0; *sv.add(1) = fd1; }
             frame.rax = 0;
         },
@@ -2637,18 +2686,21 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let mut read_fd = -1;
             let mut write_fd = -1;
 
+            // One guard across find-and-fill: two threads must never get the same slots.
+            let mut t = task.fd_table.lock();
             for i in 3..FD_MAX {
-                if task.fd_table[i].is_none() {
+                if t[i].is_none() {
                     if read_fd == -1 { read_fd = i as i32; }
                     else if write_fd == -1 { write_fd = i as i32; break; }
                 }
             }
 
             if read_fd != -1 && write_fd != -1 {
-                task.fd_table[read_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeRead(pipe.clone()));
-                task.fd_table[write_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeWrite(pipe));
-                task.set_cloexec(read_fd as usize, cloexec);
-                task.set_cloexec(write_fd as usize, cloexec);
+                t[read_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeRead(pipe.clone()));
+                t[write_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeWrite(pipe));
+                t.set_cloexec(read_fd as usize, cloexec);
+                t.set_cloexec(write_fd as usize, cloexec);
+                drop(t);
                 unsafe {
                     *fd_array_ptr.add(0) = read_fd;
                     *fd_array_ptr.add(1) = write_fd;
@@ -2665,13 +2717,16 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
             
             if oldfd < FD_MAX && newfd < FD_MAX {
-                if let Some(fd_obj) = task.fd_table[oldfd].clone() {
+                if let Some(fd_obj) = fd_snapshot(task, oldfd) {
                     // dup2(fd, fd) is a no-op that must NOT clear the flag; any other target gets a
                     // descriptor without close-on-exec, which is the whole point of dup2 in a
                     // child about to exec (it is how stdout gets redirected).
                     if oldfd != newfd {
-                        task.fd_table[newfd] = Some(fd_obj);
-                        task.set_cloexec(newfd, false);
+                        let mut t = task.fd_table.lock();
+                        let old = t[newfd].replace(fd_obj);
+                        t.set_cloexec(newfd, false);
+                        drop(t);
+                        drop(old); // the displaced descriptor is released after the guard
                     }
                     frame.rax = newfd as u64;
                 } else { frame.rax = EBADF as u64; }
@@ -2686,10 +2741,13 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             let task = &mut percpu.scheduler.tasks[curr_idx];
             if oldfd >= FD_MAX || newfd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            match task.fd_table[oldfd].clone() {
+            match fd_snapshot(task, oldfd) {
                 Some(fd_obj) => {
-                    task.fd_table[newfd] = Some(fd_obj);
-                    task.set_cloexec(newfd, arg3 & O_CLOEXEC != 0);
+                    let mut t = task.fd_table.lock();
+                    let old = t[newfd].replace(fd_obj);
+                    t.set_cloexec(newfd, arg3 & O_CLOEXEC != 0);
+                    drop(t);
+                    drop(old);
                     frame.rax = newfd as u64;
                 }
                 None => frame.rax = EBADF as u64,
@@ -2720,7 +2778,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
             if fd >= FD_MAX { frame.rax = EBADF as u64; return; }
 
-            match &task.fd_table[fd] {
+            match &fd_snapshot(task, (fd) as usize) {
                 Some(FileDescriptor::File(open_file)) => {
                     // SEEK_END needs the size, and file_size takes the VFS lock — resolve it BEFORE
                     // taking the offset lock, never inside it.
@@ -2779,7 +2837,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // Copy the path out before touching the VFS: `stat` takes the mount lock, and holding a
             // borrow of the task's fd_table across that is how the scheduler's `tasks` Vec gets
             // reallocated under a live reference.
-            let path = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let path = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(FileDescriptor::File(f)) => f.path.clone(),
                 Some(FileDescriptor::MemFd(m)) => {
                     // A regular file to the caller, sized by ftruncate. Ladybird reads st_size back
@@ -2841,7 +2899,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             if fd >= FD_MAX { frame.rax = EBADF as u64; return; }
 
-            let open_file = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let open_file = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(FileDescriptor::File(f)) => f.clone(),
                 Some(_) => { frame.rax = ENOTDIR as u64; return; }
                 None => { frame.rax = EBADF as u64; return; }
@@ -2917,16 +2975,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
             if oldfd >= FD_MAX { frame.rax = EBADF as u64; return; }
 
-            match task.fd_table[oldfd].clone() {
+            match fd_snapshot(task, oldfd) {
                 Some(fd_obj) => {
-                    let mut out = EMFILE;
-                    for i in 3..32 {
-                        if task.fd_table[i].is_none() {
-                            task.fd_table[i] = Some(fd_obj);
-                            out = i as i64;
-                            break;
-                        }
-                    }
+                    // The whole table: this stopped at 32, the same EMFILE-with-224-free-slots bug
+                    // F_DUPFD had. dup clears close-on-exec on the copy (the slot's bit is already
+                    // clear by the table invariant).
+                    let mut t = task.fd_table.lock();
+                    let out = match t.free_slot(3) {
+                        Some(i) => { t[i] = Some(fd_obj); i as i64 }
+                        None => EMFILE,
+                    };
+                    drop(t);
                     frame.rax = out as u64;
                 }
                 None => frame.rax = EBADF as u64,
@@ -2944,29 +3003,32 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             let task = &mut percpu.scheduler.tasks[curr_idx];
-            if fd >= FD_MAX || task.fd_table[fd].is_none() { frame.rax = EBADF as u64; return; }
+            if fd_snapshot(task, fd).is_none() { frame.rax = EBADF as u64; return; }
 
             const F_DUPFD_CLOEXEC: u64 = 1030;
             const FD_CLOEXEC: u64 = 1;
             match arg2 {
                 F_DUPFD | F_DUPFD_CLOEXEC => {
-                    let fd_obj = task.fd_table[fd].clone();
+                    let mut t = task.fd_table.lock();
+                    let fd_obj = t[fd].clone();
                     let mut out = EMFILE;
                     // The whole table: this stopped at 32, which is EMFILE for any process that
                     // already holds 32 descriptors while 224 slots sit free.
-                    for i in (arg3 as usize).max(3)..FD_MAX {
-                        if task.fd_table[i].is_none() {
-                            task.fd_table[i] = fd_obj;
-                            task.set_cloexec(i, arg2 == F_DUPFD_CLOEXEC);
+                    if fd_obj.is_some() {
+                        if let Some(i) = t.free_slot((arg3 as usize).max(3)) {
+                            t[i] = fd_obj;
+                            t.set_cloexec(i, arg2 == F_DUPFD_CLOEXEC);
                             out = i as i64;
-                            break;
                         }
+                    } else {
+                        out = EBADF; // closed by a sibling thread since the check above
                     }
+                    drop(t);
                     frame.rax = out as u64;
                 }
-                F_GETFD => frame.rax = if task.is_cloexec(fd) { FD_CLOEXEC } else { 0 },
+                F_GETFD => frame.rax = if task.fd_table.lock().is_cloexec(fd) { FD_CLOEXEC } else { 0 },
                 F_SETFD => {
-                    task.set_cloexec(fd, arg3 & FD_CLOEXEC != 0);
+                    task.fd_table.lock().set_cloexec(fd, arg3 & FD_CLOEXEC != 0);
                     frame.rax = 0;
                 }
                 // No per-descriptor status flags are stored (O_NONBLOCK lives on the socket
@@ -2976,7 +3038,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 F_SETFL => frame.rax = 0,
                 // F_ADD_SEALS / F_GET_SEALS: only a memfd carries seals. Ladybird seals every shared
                 // buffer against SHRINK|GROW before trusting its size (AnonymousBuffer::snapshot).
-                1033 | 1034 => match &task.fd_table[fd] {
+                1033 | 1034 => match &fd_snapshot(task, fd) {
                     Some(FileDescriptor::MemFd(m)) => {
                         let mut inner = m.inner.lock();
                         if arg2 == 1034 {
@@ -3173,10 +3235,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 thread.cwd = parent.cwd.clone();
                 // A thread is the same program, so it was launched with the same argument.
                 thread.launch_arg = parent.launch_arg.clone();
-                for i in 0..FD_MAX {
-                    if let Some(fd) = &parent.fd_table[i] { thread.fd_table[i] = Some(fd.clone()); }
-                    if parent.is_cloexec(i) { thread.set_cloexec(i, true); }
-                }
+                // B4: a thread SHARES its process's descriptor table (CLONE_FILES; musl always
+                // passes it with CLONE_THREAD). It used to get a copy, so a socket one thread
+                // opened was invisible to the others.
+                thread.fd_table = parent.fd_table.clone();
             }
 
             // CLONE_SETTLS: the new thread's FS base. The scheduler restores saved_fs_base on
@@ -3312,13 +3374,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // frames the child now shares, which broke the child's isolation.
                 crate::tlb::shootdown(parent.cr3.as_u64(), 0, crate::tlb::FULL);
 
-                // 2. Clone file descriptors (Sockets, files, pipes)
-                for i in 0..FD_MAX {
-                    if let Some(fd) = &parent.fd_table[i] {
-                        child.fd_table[i] = Some(fd.clone());
-                    }
-                    if parent.is_cloexec(i) { child.set_cloexec(i, true); }
-                }
+                // 2. Copy the descriptor table (sockets, files, pipes): a forked child gets its OWN
+                //    table holding the same open descriptions, close-on-exec bits included.
+                let copy = parent.fd_table.lock().snapshot();
+                child.fd_table = alloc::sync::Arc::new(crate::process::FdLock::new(copy));
             }
 
             // 3. Setup the child's return stack frame
@@ -3397,13 +3456,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 thread.parent_pid = parent.parent_pid;
                 thread.mmap_bump = parent.mmap_bump;
 
-                // Share the File Descriptors (Sockets)
-                for i in 0..FD_MAX {
-                    if let Some(fd) = &parent.fd_table[i] {
-                        thread.fd_table[i] = Some(fd.clone());
-                    }
-                    if parent.is_cloexec(i) { thread.set_cloexec(i, true); }
-                }
+                // Share the descriptor table (B4: shared, not copied — see clone).
+                thread.fd_table = parent.fd_table.clone();
             }
 
             let stack_top = thread.kernel_stack_top;
@@ -3593,17 +3647,21 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                     let task = &mut percpu.scheduler.tasks[curr_idx];
                     let mut doomed = alloc::vec::Vec::new();
+                    let mut closed = alloc::vec::Vec::new();
+                    let mut t = task.fd_table.lock();
                     for i in 0..FD_MAX {
-                        if !task.is_cloexec(i) { continue; }
-                        if let Some(FileDescriptor::Socket(m)) = &task.fd_table[i] {
+                        if !t.is_cloexec(i) { continue; }
+                        if let Some(FileDescriptor::Socket(m)) = &t[i] {
                             if alloc::sync::Arc::strong_count(m) == 1 {
                                 let s = m.lock();
                                 doomed.push((s.stack, s.gen, s.kind.clone()));
                             }
                         }
-                        task.fd_table[i] = None;
+                        if let Some(d) = t[i].take() { closed.push(d); }
                     }
-                    task.cloexec = [0; 4];
+                    t.cloexec = [0; 4];
+                    drop(t);
+                    drop(closed);
                     doomed
                 };
                 for (stack, gen, kind) in doomed { destroy_socket(stack, gen, kind); }
@@ -3718,18 +3776,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // 1. Safe FD Teardown using Arc Reference Counting.
             //    Collect first and free after the fd table is clear: the free path must not run
             //    while a borrow of `task` is live (see destroy_socket).
-            let mut doomed_sockets = alloc::vec::Vec::new();
-            for i in 0..FD_MAX {
-                if let Some(FileDescriptor::Socket(sock_mtx)) = &task.fd_table[i] {
-                    if alloc::sync::Arc::strong_count(sock_mtx) == 1 {
-                        let s = sock_mtx.lock();
-                        doomed_sockets.push((s.stack, s.gen, s.kind.clone()));
-                    }
-                }
-                // Safely drop our reference to the FD
-                task.fd_table[i] = None;
-            }
-            task.cloexec = [0; 4];
+            //    B4: the table is shared by the thread group; only its last holder closes anything.
+            let doomed_sockets = release_fd_table(task);
             for (stack, gen, kind) in doomed_sockets {
                 destroy_socket(stack, gen, kind);
             }
@@ -3964,16 +4012,16 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
                     let task = &mut percpu.scheduler.tasks[curr_idx];
                     let mut got = -1isize;
-                    for i in 3..FD_MAX {
-                        if task.fd_table[i].is_none() {
-                            task.fd_table[i] = Some(crate::scheduler::FileDescriptor::File(
-                                alloc::sync::Arc::new(crate::vfs::OpenFile::new(vnode)),
-                            ));
-                            task.set_cloexec(i, flags & 0x80000 != 0); // O_CLOEXEC
-                            got = i as isize;
-                            break;
-                        }
+                    // One guard across find-and-fill: two threads must never get the same slot.
+                    let mut t = task.fd_table.lock();
+                    if let Some(i) = t.free_slot(3) {
+                        t[i] = Some(crate::scheduler::FileDescriptor::File(
+                            alloc::sync::Arc::new(crate::vfs::OpenFile::new(vnode)),
+                        ));
+                        t.set_cloexec(i, flags & 0x80000 != 0); // O_CLOEXEC
+                        got = i as isize;
                     }
+                    drop(t);
                     frame.rax = if got < 0 { EMFILE as u64 } else { got as u64 };
                 }
                 None => frame.rax = ENOENT as u64,
@@ -4180,7 +4228,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let m = match read_msghdr(arg2) { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let target = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(d) => d.clone(),
                 None => { frame.rax = EBADF as u64; return; }
             };
@@ -4229,7 +4277,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let m = match read_msghdr(arg2) { Ok(m) => m, Err(e) => { frame.rax = e as u64; return; } };
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let target = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(d) => d.clone(),
                 None => { frame.rax = EBADF as u64; return; }
             };
@@ -4275,12 +4323,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         let mut leftover = alloc::vec::Vec::new();
                         for d in batch.into_iter() {
                             if installed.len() < room {
-                                if let Some(slot) = (3..FD_MAX).find(|&i| task.fd_table[i].is_none()) {
-                                    task.fd_table[slot] = Some(d);
-                                    task.set_cloexec(slot, arg3 & MSG_CMSG_CLOEXEC != 0);
+                                let mut t = task.fd_table.lock();
+                                if let Some(slot) = t.free_slot(3) {
+                                    t[slot] = Some(d);
+                                    t.set_cloexec(slot, arg3 & MSG_CMSG_CLOEXEC != 0);
                                     installed.push(slot as i32);
                                     continue;
                                 }
+                                drop(t);
                             }
                             leftover.push(d);
                         }
@@ -4297,10 +4347,14 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             if unsafe { crate::uaccess::copy_to_user(m.control, c.as_ptr(), c.len()) }.is_err() {
                                 // The descriptors are installed but the caller cannot learn their
                                 // numbers: close them again rather than leak them.
+                                let mut closed = alloc::vec::Vec::new();
+                                let mut t = task.fd_table.lock();
                                 for v in installed.iter() {
-                                    task.fd_table[*v as usize] = None;
-                                    task.set_cloexec(*v as usize, false);
+                                    if let Some(d) = t[*v as usize].take() { closed.push(d); }
+                                    t.set_cloexec(*v as usize, false);
                                 }
+                                drop(t);
+                                drop(closed);
                                 frame.rax = EFAULT as u64;
                                 return;
                             }
@@ -4343,7 +4397,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let (fd, level, name, val, len) = (arg1 as usize, arg2, arg3, arg4, arg5);
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let target = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(d @ (FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. })) => d.clone(),
                 Some(_) => { frame.rax = ENOTSOCK as u64; return; }
                 None => { frame.rax = EBADF as u64; return; }
@@ -4449,7 +4503,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let fd = arg1 as usize;
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            let target = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let target = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(d) => d.clone(),
                 None => { frame.rax = EBADF as u64; return; }
             };
@@ -4516,15 +4570,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             let task = &mut percpu.scheduler.tasks[curr_idx];
-            match (3..FD_MAX).find(|&i| task.fd_table[i].is_none()) {
+            let mut t = task.fd_table.lock();
+            match t.free_slot(3) {
                 Some(slot) => {
                     let m = crate::scheduler::MemFd::new(arg2 & MFD_ALLOW_SEALING != 0);
-                    task.fd_table[slot] = Some(FileDescriptor::MemFd(alloc::sync::Arc::new(m)));
-                    task.set_cloexec(slot, arg2 & MFD_CLOEXEC != 0);
+                    t[slot] = Some(FileDescriptor::MemFd(alloc::sync::Arc::new(m)));
+                    t.set_cloexec(slot, arg2 & MFD_CLOEXEC != 0);
                     frame.rax = slot as u64;
                 }
                 None => frame.rax = EMFILE as u64,
             }
+            drop(t);
         },
 
         77 => { // SYS_FTRUNCATE(fd, length)
@@ -4533,7 +4589,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if len < 0 { frame.rax = EINVAL as u64; return; }
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
-            let m = match &percpu.scheduler.tasks[curr_idx].fd_table[fd] {
+            let m = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(FileDescriptor::MemFd(m)) => m.clone(),
                 // Regular files: the VFS has no truncate yet, so this is refused rather than faked.
                 Some(FileDescriptor::File(_)) => { frame.rax = EINVAL as u64; return; }
@@ -4702,7 +4758,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             let ok = curr_idx < percpu.scheduler.tasks.len()
                 && (arg1 as usize) < FD_MAX
-                && percpu.scheduler.tasks[curr_idx].fd_table[arg1 as usize].is_some();
+                && fd_snapshot(&percpu.scheduler.tasks[curr_idx], (arg1 as usize) as usize).is_some();
             frame.rax = if ok { 0 } else { EBADF as u64 };
         },
 
@@ -6620,7 +6676,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                 if curr_idx < percpu.scheduler.tasks.len() {
                     let task = &mut percpu.scheduler.tasks[curr_idx];
-                    if let Some(FileDescriptor::Socket(sock_mtx)) = &task.fd_table[fd] {
+                    if let Some(FileDescriptor::Socket(sock_mtx)) = &fd_snapshot(task, (fd) as usize) {
                         sock_mtx.lock().timeout_ms = arg2;
                         frame.rax = 0;
                     }
@@ -7226,8 +7282,11 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
     if curr_idx >= percpu.scheduler.tasks.len() { return EBADF as isize; }
     
     let task = &mut percpu.scheduler.tasks[curr_idx];
-    
-    if let Some(fd_enum) = &task.fd_table[fd] {
+
+    // B4: cloned out under a short lock — the socket arm below yields, and nothing may hold the
+    // table's lock across that. The clone is one extra reference: the EOF tests count it (`<= 2`).
+    let snap = fd_snapshot(task, fd);
+    if let Some(fd_enum) = &snap {
         match fd_enum {
             FileDescriptor::File(open_file) => {
                 let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
@@ -7341,7 +7400,8 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                 }
                 
                 if bytes_read == 0 { 
-                    if alloc::sync::Arc::strong_count(pipe_mtx) == 1 {
+                    // Our table entry + our snapshot = 2: no write end is left anywhere.
+                    if alloc::sync::Arc::strong_count(pipe_mtx) <= 2 {
                         return 0; // EOF
                     } else {
                         return EAGAIN as isize; 
@@ -7358,11 +7418,10 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                 let n = data.len();
                 unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, n); }
                 if n == 0 {
-                    // ★ Same rule as the pipe arm, and the reason `rx` must be BORROWED from the
-                    // fd table rather than cloned: a count of 1 means we are the only holder, so
-                    // the peer's `tx` is gone and no more data can ever arrive — EOF. Any extra
+                    // ★ Same rule as the pipe arm: our table entry + our snapshot = 2 means the
+                    // peer's `tx` is gone and no more data can ever arrive — EOF. Any OTHER extra
                     // reference makes that unreachable and the reader hangs forever instead.
-                    if alloc::sync::Arc::strong_count(rx) == 1 { return 0; }
+                    if alloc::sync::Arc::strong_count(rx) <= 2 { return 0; }
                     return EAGAIN as isize;
                 }
                 return n as isize;
@@ -7399,7 +7458,9 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     
     let buf_slice = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
 
-    if let Some(fd_enum) = &task.fd_table[fd] {
+    // B4: cloned out under a short lock, as in the read path (the socket arm yields).
+    let snap = fd_snapshot(task, fd);
+    if let Some(fd_enum) = &snap {
         match fd_enum {
             FileDescriptor::File(open_file) => return open_file.write(buf_slice) as isize,
             FileDescriptor::MemFd(m) => {
@@ -7482,7 +7543,7 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
                 // Reported as EPIPE rather than silently succeeding, because an IPC peer that
                 // died is exactly the case the caller must notice; buffering into a queue nobody
                 // will ever drain would present as a hang instead.
-                if alloc::sync::Arc::strong_count(tx) == 1 { return EPIPE as isize; }
+                if alloc::sync::Arc::strong_count(tx) <= 2 { return EPIPE as isize; } // entry + snapshot
                 tx.lock().push(buf_slice, alloc::vec::Vec::new());
                 return len as isize;
             }
@@ -7576,17 +7637,16 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
             // 29 sockets and, worse, a process whose low fds were already taken by FILES got
             // `EMFILE` for a socket while 224 slots sat empty. A browser opens a connection per
             // request (there is no keep-alive yet), so this is a ceiling it can actually reach.
-            for i in 3..crate::process::FD_MAX {
-                if task.fd_table[i].is_none() {
-                    let ks = KernelSocket {
-                        kind: kind.clone(), local_port, remote: None,
-                        non_blocking: is_non_blocking, stack, gen,
-                        timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
-                    };
-                    task.fd_table[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
-                    task.set_cloexec(i, cloexec);
-                    break 'place Some(i as i64);
-                }
+            let mut t = task.fd_table.lock();
+            if let Some(i) = t.free_slot(3) {
+                let ks = KernelSocket {
+                    kind: kind.clone(), local_port, remote: None,
+                    non_blocking: is_non_blocking, stack, gen,
+                    timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
+                };
+                t[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
+                t.set_cloexec(i, cloexec);
+                break 'place Some(i as i64);
             }
             None
         };
@@ -7619,7 +7679,8 @@ pub extern "C" fn sys_connect(fd: usize, addr_ptr: *const u8, addr_len: usize, t
     
     if fd >= FD_MAX { return EBADF; }
     
-    if let Some(FileDescriptor::Socket(sock_mtx)) = &task.fd_table[fd] {
+    // B4: cloned out — the connect wait below yields.
+    if let Some(FileDescriptor::Socket(sock_mtx)) = &fd_snapshot(task, fd) {
         let mut sock = sock_mtx.lock();
         let addr = IpAddress::Ipv4(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]));
         sock.remote = Some(IpEndpoint::new(addr, port));

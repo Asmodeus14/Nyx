@@ -108,6 +108,134 @@ const ENFORCE_ELF_PROT: bool = true;
 /// calling process. 32 was also simply too few — a browser opens more than that in sockets alone.
 pub const FD_MAX: usize = 256;
 
+/// A process's descriptor table and its close-on-exec bits (B4 step 2).
+///
+/// Lives behind `Arc<FdLock>` and is SHARED by every thread of a process, as POSIX requires: a
+/// socket one thread opens is usable from every other. `clone(CLONE_FILES)`/`spawn_thread` share
+/// the `Arc`; `fork` gets a deep copy (`snapshot`). Before this every thread got its own copy, so
+/// a descriptor opened after `pthread_create` was invisible to the other threads, and every copy
+/// held an extra reference that kept a hung-up pipe or socketpair looking alive.
+///
+/// `fds` is always length `FD_MAX` — never grown or shrunk — so `t[i]` is safe exactly when
+/// `i < FD_MAX`, and every caller still has to check.
+pub struct FdTable {
+    pub fds: Vec<Option<FileDescriptor>>,
+    /// Close-on-exec, one bit per slot (`FD_MAX` = 256 bits).
+    ///
+    /// Invariant: a bit is set only while its slot holds a descriptor. Every path that empties a
+    /// slot clears the bit, so a newly allocated descriptor always starts without it, and only the
+    /// calls that ask for it (`O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, `F_DUPFD_CLOEXEC`, `dup3`)
+    /// ever set one. `execve` closes every flagged descriptor once the new image is committed.
+    pub cloexec: [u64; 4],
+}
+
+impl FdTable {
+    pub fn new() -> Self {
+        FdTable { fds: alloc::vec![None; FD_MAX], cloexec: [0; 4] }
+    }
+
+    /// A deep copy for `fork`: same descriptors (each `Arc` cloned), same close-on-exec bits.
+    pub fn snapshot(&self) -> Self {
+        FdTable { fds: self.fds.clone(), cloexec: self.cloexec }
+    }
+
+    /// Whether `fd` is marked close-on-exec. Out-of-range is simply "no".
+    pub fn is_cloexec(&self, fd: usize) -> bool {
+        fd < FD_MAX && self.cloexec[fd / 64] & (1u64 << (fd % 64)) != 0
+    }
+
+    /// Mark or clear close-on-exec on `fd`. Out-of-range is ignored: callers check the fd against
+    /// the table before they get here.
+    pub fn set_cloexec(&mut self, fd: usize, on: bool) {
+        if fd >= FD_MAX {
+            return;
+        }
+        let bit = 1u64 << (fd % 64);
+        if on {
+            self.cloexec[fd / 64] |= bit;
+        } else {
+            self.cloexec[fd / 64] &= !bit;
+        }
+    }
+
+    /// Lowest free slot at or above `from`, if any.
+    pub fn free_slot(&self, from: usize) -> Option<usize> {
+        (from..FD_MAX).find(|&i| self.fds[i].is_none())
+    }
+}
+
+impl core::ops::Index<usize> for FdTable {
+    type Output = Option<FileDescriptor>;
+    fn index(&self, i: usize) -> &Option<FileDescriptor> { &self.fds[i] }
+}
+
+impl core::ops::IndexMut<usize> for FdTable {
+    fn index_mut(&mut self, i: usize) -> &mut Option<FileDescriptor> { &mut self.fds[i] }
+}
+
+/// The lock around a shared `FdTable`. It MASKS INTERRUPTS while held.
+///
+/// Threads of one process can run on different cores, and the table is reached both from syscalls
+/// (IF=0) and from paths that run with interrupts on. A plain spinlock taken with IF=1 can be
+/// preempted while held, and a sibling on the same core then spins with IF=0 forever. Masking in
+/// the lock itself is the rule this kernel learned from `MEMORY_MANAGER`.
+///
+/// ★ Rules for holders: never yield, sleep or block while holding the guard, never call anything
+/// that takes this lock again (spinlocks are not re-entrant: that is a silent self-deadlock), and
+/// never run socket teardown (`destroy_socket`) under it — collect, drop the guard, then free.
+pub struct FdLock(spin::Mutex<FdTable>);
+
+pub struct FdGuard<'a> {
+    guard: core::mem::ManuallyDrop<spin::MutexGuard<'a, FdTable>>,
+    irq_was_on: bool,
+}
+
+impl FdLock {
+    pub fn new(t: FdTable) -> Self { FdLock(spin::Mutex::new(t)) }
+
+    /// The table, by value — for the last holder of the `Arc` (see `release_fd_table`).
+    pub fn into_inner(self) -> FdTable { self.0.into_inner() }
+
+    pub fn lock(&self) -> FdGuard<'_> {
+        let irq_was_on = x86_64::instructions::interrupts::are_enabled();
+        x86_64::instructions::interrupts::disable();
+        let mut spins: u64 = 0;
+        loop {
+            if let Some(g) = self.0.try_lock() {
+                return FdGuard { guard: core::mem::ManuallyDrop::new(g), irq_was_on };
+            }
+            spins += 1;
+            // A holder never keeps this for more than a few microseconds, so ~a second of
+            // spinning means a holder broke a rule above (most likely re-entry on this core).
+            // Say so once instead of hanging silently.
+            if spins == 200_000_000 {
+                crate::serial_println!("[FDLOCK] stuck: fd table lock held for ~1s (re-entry?)");
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+impl<'a> core::ops::Deref for FdGuard<'a> {
+    type Target = FdTable;
+    fn deref(&self) -> &FdTable { &self.guard }
+}
+
+impl<'a> core::ops::DerefMut for FdGuard<'a> {
+    fn deref_mut(&mut self) -> &mut FdTable { &mut self.guard }
+}
+
+impl<'a> Drop for FdGuard<'a> {
+    fn drop(&mut self) {
+        // Release the lock BEFORE re-enabling interrupts, or a preemption between the two would
+        // reopen exactly the window this type exists to close.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.guard); }
+        if self.irq_was_on {
+            x86_64::instructions::interrupts::enable();
+        }
+    }
+}
+
 /// Load all PT_LOAD segments and collect the metadata the SysV auxv needs (PT_PHDR/PT_TLS).
 /// Static binaries only — PT_INTERP (dynamic) is rejected.
 /// Validate an ELF image for execution (M1-T7). It touches NO memory and changes no state, so
@@ -393,23 +521,9 @@ pub struct Process {
     pub saved_rsp: u64,              
     pub kernel_stack_top: u64,       
     pub mmap_bump: u64,
-    /// Open descriptors. A `Vec` rather than a 256-entry inline array on purpose: `Process` lives
-    /// in `scheduler.tasks: Vec<Process>`, which reallocates, and an inline array would mean
-    /// copying 4 KiB per process on every growth and every fork. Indexing syntax is unchanged, but
-    /// it is always length `FD_MAX` — never grown or shrunk — so `fd_table[i]` is safe exactly when
-    /// `i < FD_MAX`, and every caller still has to check.
-    pub fd_table: alloc::vec::Vec<Option<FileDescriptor>>,
-    /// Close-on-exec, one bit per `fd_table` slot (`FD_MAX` = 256 bits).
-    ///
-    /// Invariant: a bit is set only while its slot holds a descriptor. Every path that empties a
-    /// slot clears the bit, so a newly allocated descriptor always starts without it, and only the
-    /// calls that ask for it (`O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, `F_DUPFD_CLOEXEC`, `dup3`)
-    /// ever set one. `execve` closes every flagged descriptor once the new image is committed.
-    ///
-    /// Before this, close-on-exec was accepted and ignored, so every child inherited every
-    /// descriptor its parent had, including the parent's own end of each socketpair. A child
-    /// holding its parent's end never sees EOF when the parent dies, so it never exits either.
-    pub cloexec: [u64; 4],
+    /// Open descriptors and close-on-exec bits, SHARED by every thread of the process (see
+    /// `FdTable`). Lock it with `.lock()`; never hold the guard across a yield.
+    pub fd_table: alloc::sync::Arc<FdLock>,
     /// `prctl(PR_SET_PDEATHSIG)`: the signal to post to THIS task when its parent exits, or 0.
     pub pdeathsig: u8,
     /// `prctl(PR_SET_NAME)`: the 15-byte name, NUL-padded. Nothing reads it but `PR_GET_NAME`.
@@ -498,25 +612,6 @@ pub struct Process {
 pub const KERNEL_STACK_PAGES: usize = 4;
 
 impl Process {
-    /// Whether `fd` is marked close-on-exec. Out-of-range is simply "no".
-    pub fn is_cloexec(&self, fd: usize) -> bool {
-        fd < FD_MAX && self.cloexec[fd / 64] & (1u64 << (fd % 64)) != 0
-    }
-
-    /// Mark or clear close-on-exec on `fd`. Out-of-range is ignored: callers check the fd against
-    /// the table before they get here.
-    pub fn set_cloexec(&mut self, fd: usize, on: bool) {
-        if fd >= FD_MAX {
-            return;
-        }
-        let bit = 1u64 << (fd % 64);
-        if on {
-            self.cloexec[fd / 64] |= bit;
-        } else {
-            self.cloexec[fd / 64] &= !bit;
-        }
-    }
-
     pub fn new() -> Result<Self, &'static str> {
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
         
@@ -533,8 +628,7 @@ impl Process {
             saved_rsp: kernel_stack, 
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000, 
-            fd_table: alloc::vec![None; FD_MAX],
-            cloexec: [0; 4],
+            fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],
             umask: 0o022,
@@ -574,8 +668,7 @@ impl Process {
             saved_rsp: kernel_stack,
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000,
-            fd_table: alloc::vec![None; FD_MAX],
-            cloexec: [0; 4],
+            fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],
             umask: 0o022,
@@ -625,8 +718,7 @@ impl Process {
             saved_rsp: kernel_stack,
             kernel_stack_top: kernel_stack,
             mmap_bump: 0x4000_0000_0000,
-            fd_table: alloc::vec![None; FD_MAX],
-            cloexec: [0; 4],
+            fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],
             umask: 0o022,
