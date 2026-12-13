@@ -651,7 +651,8 @@ fn release_fd_table(
         for d in lock.into_inner().fds.into_iter().flatten() {
             if let FileDescriptor::Socket(m) = &d {
                 if alloc::sync::Arc::strong_count(m) == 1 {
-                    let s = m.lock();
+                    let mut s = m.lock();
+                    s.torn_down = true; // freed explicitly below; Drop must not repeat it
                     doomed.push((s.stack, s.gen, s.kind.clone()));
                 }
             }
@@ -2157,13 +2158,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // dup2'd or inherited fd must not be RST out from under the other holder.
                 //
                 // B4: one guard across test-and-clear, and the descriptor itself is dropped after
-                // the guard. Known gap: a socket another THREAD is blocked on holds an extra
-                // reference, so closing it here does not RST it and its stack handle is not freed.
+                // the guard. A socket another THREAD is still blocked on is not freed here (its
+                // snapshot is a second reference); `KernelSocket`'s Drop frees it when that
+                // thread lets go.
                 let (doomed, old) = {
                     let mut t = task.fd_table.lock();
                     let doomed = match &t[arg1 as usize] {
                         Some(FileDescriptor::Socket(m)) if alloc::sync::Arc::strong_count(m) == 1 => {
-                            let s = m.lock();
+                            let mut s = m.lock();
+                            s.torn_down = true; // freed explicitly below; Drop must not repeat it
                             Some((s.stack, s.gen, s.kind.clone()))
                         }
                         _ => None,
@@ -3653,7 +3656,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         if !t.is_cloexec(i) { continue; }
                         if let Some(FileDescriptor::Socket(m)) = &t[i] {
                             if alloc::sync::Arc::strong_count(m) == 1 {
-                                let s = m.lock();
+                                let mut s = m.lock();
+                                s.torn_down = true; // freed explicitly below; Drop must not repeat it
                                 doomed.push((s.stack, s.gen, s.kind.clone()));
                             }
                         }
@@ -7643,6 +7647,7 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
                     kind: kind.clone(), local_port, remote: None,
                     non_blocking: is_non_blocking, stack, gen,
                     timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
+                    torn_down: false,
                 };
                 t[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
                 t.set_cloexec(i, cloexec);

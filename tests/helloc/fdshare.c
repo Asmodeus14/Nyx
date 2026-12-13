@@ -22,7 +22,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -98,6 +100,19 @@ static void *t_many(void *a) {
         fds_by_thread[k][2 * i] = p[0];
         fds_by_thread[k][2 * i + 1] = p[1];
     }
+    return NULL;
+}
+
+// ---------------------------------------------------------------- 6. close under a blocked reader
+static int blocked_sock = -1;
+static volatile int blocked_ret = 99, blocked_errno = 0, blocked_done = 0, blocked_started = 0;
+static void *t_block_recv(void *a) {
+    (void)a;
+    char b[8];
+    blocked_started = 1;
+    blocked_ret = (int)recv(blocked_sock, b, sizeof b, 0);   // SO_RCVTIMEO bounds this
+    blocked_errno = errno;
+    blocked_done = 1;
     return NULL;
 }
 
@@ -178,6 +193,65 @@ int main(void) {
     check(pipe_from_thread[1] >= 0 && write(pipe_from_thread[1], "ok", 2) == 2,
           "the pipe a finished worker opened is still writable");
     check(read_wait(pipe_from_thread[0], buf, sizeof buf, 1000) >= 2, "and readable");
+
+    section("close() while another thread is blocked on the socket");
+    // The blocked thread's reference is the LAST one once the main thread closes. Nyx used to leak
+    // the socket's network-stack handle in exactly this case; the kernel now frees it when that
+    // thread lets go (serial: "[SOCK] last reference dropped"). Here: nothing hangs or crashes.
+    blocked_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (blocked_sock < 0) {
+        printf("  skip  no network stack (socket: errno %d)\n", errno);
+    } else {
+        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(40123), .sin_addr = { htonl(INADDR_LOOPBACK) } };
+        (void)bind(blocked_sock, (struct sockaddr *)&sa, sizeof sa);
+        struct timeval tv = { 2, 0 };
+        check(setsockopt(blocked_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0, "SO_RCVTIMEO 2 s");
+        pthread_create(&w, NULL, t_block_recv, NULL);
+        for (int i = 0; i < 200 && !blocked_started; i++) sleep_ms(5);
+        sleep_ms(300);                      // well inside recv by now, with 1.7 s of timeout left
+        if (blocked_done) {
+            // Nyx's UDP recv does not block yet (it returns EAGAIN at once; task #8), so the
+            // situation under test cannot be built with UDP here. Not a failure of THIS change:
+            // the same Drop backstop is exercised deterministically by the dup2 section below.
+            printf("  skip  UDP recv returned at once (ret %d errno %d): UDP recv does not block on this kernel\n",
+                   blocked_ret, blocked_errno);
+            pthread_join(w, NULL);
+            close(blocked_sock);
+            goto after_blocked;
+        }
+        check(!blocked_done, "the worker is blocked in recv");
+        check(close(blocked_sock) == 0, "the main thread closes it while the worker is blocked");
+        for (int i = 0; i < 500 && !blocked_done; i++) sleep_ms(10);
+        check(blocked_done, "the blocked recv still returns, nothing hangs");
+        // A TIMEOUT proves the worker really was blocked on the open socket when close() ran (the
+        // case under test); EBADF would mean close() won the race and the test proved nothing.
+        check(blocked_ret == -1 && (blocked_errno == EAGAIN || blocked_errno == EWOULDBLOCK),
+              "and it ends by timing out (EAGAIN), not EBADF");
+        if (!(blocked_ret == -1 && blocked_errno == EAGAIN))
+            printf("        recv returned %d errno %d\n", blocked_ret, blocked_errno);
+        pthread_join(w, NULL);
+        check(!is_open(blocked_sock), "and the descriptor is closed for everyone");
+    }
+after_blocked:
+
+    section("a socket's last reference dropped without close()");
+    // dup2 over a socket's slot drops the socket's last reference without any close(). Nyx used to
+    // leak its network-stack handle here; KernelSocket's Drop now queues the free (serial:
+    // "[SOCK] last reference dropped"). The same backstop covers the blocked-thread case above.
+    {
+        int so = socket(AF_INET, SOCK_DGRAM, 0);
+        if (so < 0) {
+            printf("  skip  no network stack (socket: errno %d)\n", errno);
+        } else {
+            int px[2];
+            check(pipe(px) == 0, "pipe");
+            check(dup2(px[0], so) == so, "dup2 a pipe over the socket's descriptor");
+            char c = 'q';
+            check(write(px[1], &c, 1) == 1 && read_wait(so, &c, 1, 1000) == 1 && c == 'q',
+                  "the slot now holds the pipe");
+            close(so); close(px[0]); close(px[1]);
+        }
+    }
 
     section("fork gives the child its own copy");
     int keep = pipe_from_thread[0];

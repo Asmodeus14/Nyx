@@ -72,6 +72,25 @@ pub struct KernelSocket {
     /// TLS handshake that stops mid-flight has no way out — and userspace cannot impose its own
     /// deadline, because it never regains control to check one. Set via syscall 549.
     pub timeout_ms: u64,
+    /// Set by an explicit teardown (close / exit / exec) that has already queued this socket's
+    /// stack handle for freeing, so `Drop` does not free it a second time. A double free is not
+    /// harmless: the handle may already belong to a NEW socket by then.
+    pub torn_down: bool,
+}
+
+impl Drop for KernelSocket {
+    /// The backstop for every path that lets the LAST reference go without tearing the socket
+    /// down: close() while another thread is blocked on it (that thread's snapshot is the last
+    /// reference), dup2/dup3 overwriting a socket, a descriptor dropped from a SCM_RIGHTS batch.
+    /// Each of those used to leak the smoltcp handle and never send the RST.
+    ///
+    /// Runs wherever the last `Arc` happens to drop — possibly under the fd lock or inside a
+    /// socket-set closure — so it only QUEUES the free; the network poller does it.
+    fn drop(&mut self) {
+        if !self.torn_down {
+            crate::drivers::net::queue_socket_reap(self.stack, self.gen, self.kind.clone());
+        }
+    }
 }
 
 #[derive(Clone)]

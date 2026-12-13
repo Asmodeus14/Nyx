@@ -514,6 +514,20 @@ pub fn destroy_socket_deferred(stack: NetStack, gen: u64, kind: crate::scheduler
     }
 }
 
+/// Queue a socket for the poller to free, never touching a socket-set lock. For `KernelSocket`'s
+/// `Drop`, which can run while one of those locks is already held by the dropping code.
+pub fn queue_socket_reap(stack: NetStack, gen: u64, kind: crate::scheduler::SocketKind) {
+    // Logged (first 16 only): this path firing means a socket's last reference went away without
+    // an explicit close tearing it down, which is exactly what tests/helloc/fdshare.c checks for.
+    static LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+        crate::serial_println!("[SOCK] last reference dropped: socket queued for teardown");
+    }
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        REAP_QUEUE.lock().push((stack, gen, kind));
+    });
+}
+
 fn free_in(sockets: &mut SocketSet<'static>, kind: &crate::scheduler::SocketKind) {
     match *kind {
         crate::scheduler::SocketKind::Tcp(h) => {
