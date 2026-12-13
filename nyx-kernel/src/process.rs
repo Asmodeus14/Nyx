@@ -173,68 +173,15 @@ impl core::ops::IndexMut<usize> for FdTable {
     fn index_mut(&mut self, i: usize) -> &mut Option<FileDescriptor> { &mut self.fds[i] }
 }
 
-/// The lock around a shared `FdTable`. It MASKS INTERRUPTS while held.
+/// The lock around a shared `FdTable`: an `IrqMutex`, so it MASKS INTERRUPTS while held.
 ///
 /// Threads of one process can run on different cores, and the table is reached both from syscalls
-/// (IF=0) and from paths that run with interrupts on. A plain spinlock taken with IF=1 can be
-/// preempted while held, and a sibling on the same core then spins with IF=0 forever. Masking in
-/// the lock itself is the rule this kernel learned from `MEMORY_MANAGER`.
+/// (IF=0) and from paths that run with interrupts on; see `irq_mutex` for why that needs masking.
 ///
 /// ★ Rules for holders: never yield, sleep or block while holding the guard, never call anything
 /// that takes this lock again (spinlocks are not re-entrant: that is a silent self-deadlock), and
 /// never run socket teardown (`destroy_socket`) under it — collect, drop the guard, then free.
-pub struct FdLock(spin::Mutex<FdTable>);
-
-pub struct FdGuard<'a> {
-    guard: core::mem::ManuallyDrop<spin::MutexGuard<'a, FdTable>>,
-    irq_was_on: bool,
-}
-
-impl FdLock {
-    pub fn new(t: FdTable) -> Self { FdLock(spin::Mutex::new(t)) }
-
-    /// The table, by value — for the last holder of the `Arc` (see `release_fd_table`).
-    pub fn into_inner(self) -> FdTable { self.0.into_inner() }
-
-    pub fn lock(&self) -> FdGuard<'_> {
-        let irq_was_on = x86_64::instructions::interrupts::are_enabled();
-        x86_64::instructions::interrupts::disable();
-        let mut spins: u64 = 0;
-        loop {
-            if let Some(g) = self.0.try_lock() {
-                return FdGuard { guard: core::mem::ManuallyDrop::new(g), irq_was_on };
-            }
-            spins += 1;
-            // A holder never keeps this for more than a few microseconds, so ~a second of
-            // spinning means a holder broke a rule above (most likely re-entry on this core).
-            // Say so once instead of hanging silently.
-            if spins == 200_000_000 {
-                crate::serial_println!("[FDLOCK] stuck: fd table lock held for ~1s (re-entry?)");
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
-impl<'a> core::ops::Deref for FdGuard<'a> {
-    type Target = FdTable;
-    fn deref(&self) -> &FdTable { &self.guard }
-}
-
-impl<'a> core::ops::DerefMut for FdGuard<'a> {
-    fn deref_mut(&mut self) -> &mut FdTable { &mut self.guard }
-}
-
-impl<'a> Drop for FdGuard<'a> {
-    fn drop(&mut self) {
-        // Release the lock BEFORE re-enabling interrupts, or a preemption between the two would
-        // reopen exactly the window this type exists to close.
-        unsafe { core::mem::ManuallyDrop::drop(&mut self.guard); }
-        if self.irq_was_on {
-            x86_64::instructions::interrupts::enable();
-        }
-    }
-}
+pub type FdLock = crate::irq_mutex::IrqMutex<FdTable>;
 
 /// Load all PT_LOAD segments and collect the metadata the SysV auxv needs (PT_PHDR/PT_TLS).
 /// Static binaries only — PT_INTERP (dynamic) is rejected.
@@ -504,7 +451,8 @@ pub unsafe fn enter_userspace(entry: u64, stack: u64) -> ! {
     );
 }
 
-static NEXT_PID: AtomicU64 = AtomicU64::new(1);
+/// Also read (never written) by the stall watchdog in thermal.rs: a pid being issued is "progress".
+pub static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Process {
     pub pid: u64,

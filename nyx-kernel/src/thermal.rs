@@ -147,6 +147,108 @@ fn sample_tasks(out: &mut [CpuSample; CPU_TRACK]) -> usize {
     n
 }
 
+/// Stall watchdog: make a "nothing happens any more" hang describe itself (M01 stalled once after
+/// ~13 fork rounds with every core idle, and the log said nothing about why).
+///
+/// Two independent triggers, checked once per governor cycle:
+///   1. a task has been waiting for a child (`WaitReason::Child`) for 5+ seconds AND no new task
+///      has been created for 5+ seconds (`NEXT_PID` unchanged). The second half matters: a parent
+///      may legitimately wait a long time for one busy child (nyx-init waits on the whole selftest),
+///      but then the child is doing work. A real stall creates nothing. A parent in
+///      wait4 flips Blocked/Ready every 20 ms and the reason is reset on each wake, so a pid is
+///      only forgotten after 3 consecutive cycles without being seen;
+///   2. a core's inbox has been HELD or non-empty for 3 consecutive cycles. The owner drains it
+///      every tick, so a handover that sits there for seconds is itself the bug.
+/// Either one prints ONE dump of every core's tasks and inbox, then the watchdog stays quiet.
+/// Reading other cores' tasks from here is racy — the same trade `sample_tasks` makes — and is
+/// acceptable for a diagnostic that runs only once something is already wrong. The inbox is only
+/// ever `try_lock`ed, so a stuck lock is reported, never waited on.
+const STALL_SLOTS: usize = 8;
+static mut STALL_PIDS: [(u64, u64, u8); STALL_SLOTS] = [(0, 0, 0); STALL_SLOTS]; // (pid, first_ms, misses)
+static mut STALL_INBOX_CYCLES: [u8; 32] = [0; 32];
+static mut STALL_DUMPED: bool = false;
+static mut STALL_LAST_PID: (u64, u64) = (0, 0); // (NEXT_PID value, uptime when it last changed)
+
+fn stall_watch() {
+    use crate::scheduler::{TaskState, WaitReason};
+    unsafe {
+        if STALL_DUMPED { return; }
+        let now = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
+        let cores = match &crate::percpu::PER_CPU { Some(c) => c, None => return };
+        let active = crate::smp::ACTIVE_CORES.load(core::sync::atomic::Ordering::SeqCst).clamp(1, cores.len());
+
+        let np = crate::process::NEXT_PID.load(core::sync::atomic::Ordering::Relaxed);
+        if np != STALL_LAST_PID.0 { STALL_LAST_PID = (np, now); }
+        let idle_creation = now.saturating_sub(STALL_LAST_PID.1) >= 5000;
+
+        // Trigger 1: long child waits, with nothing new being created.
+        let mut seen = [0u64; STALL_SLOTS];
+        let mut ns = 0;
+        for core in cores[..active].iter() {
+            for t in core.scheduler.tasks.iter() {
+                if t.wait_reason == WaitReason::Child && ns < STALL_SLOTS { seen[ns] = t.pid; ns += 1; }
+            }
+        }
+        let mut trigger: Option<&str> = None;
+        for slot in STALL_PIDS.iter_mut() {
+            if slot.0 == 0 { continue; }
+            if seen[..ns].contains(&slot.0) {
+                slot.2 = 0;
+                if now.saturating_sub(slot.1) >= 5000 && idle_creation {
+                    trigger = Some("a task has waited for a child for 5s+ and no task was created in 5s");
+                }
+            } else {
+                slot.2 += 1;
+                if slot.2 >= 3 { *slot = (0, 0, 0); }
+            }
+        }
+        for &pid in seen[..ns].iter() {
+            if STALL_PIDS.iter().any(|s| s.0 == pid) { continue; }
+            if let Some(free) = STALL_PIDS.iter_mut().find(|s| s.0 == 0) { *free = (pid, now, 0); }
+        }
+
+        // Trigger 2: an inbox that does not drain.
+        for (i, core) in cores[..active].iter().enumerate().take(32) {
+            // Interrupts masked while the lock is held: a holder preempted mid-hold is exactly the
+            // failure this watchdog exists to catch, so it must never be one itself.
+            let stuck = x86_64::instructions::interrupts::without_interrupts(|| {
+                match core.scheduler.inbox.try_lock() {
+                    Some(g) => !g.is_empty(),
+                    None => true,
+                }
+            });
+            STALL_INBOX_CYCLES[i] = if stuck { STALL_INBOX_CYCLES[i].saturating_add(1) } else { 0 };
+            if STALL_INBOX_CYCLES[i] >= 3 { trigger = Some("an inbox has not drained for 3 cycles"); }
+        }
+
+        let why = match trigger { Some(w) => w, None => return };
+        STALL_DUMPED = true;
+        crate::serial_println!("[STALL] {} — uptime {} ms, {} active core(s). One-shot dump:", why, now, active);
+        for (i, core) in cores[..active].iter().enumerate() {
+            let cur = core.scheduler.core_task_idx[i % 32];
+            let cur_pid = core.scheduler.tasks.get(cur).map(|t| t.pid).unwrap_or(u64::MAX);
+            crate::serial_println!("[STALL] core {}: running idx {} (pid {}), {} slot(s)",
+                i, cur, cur_pid, core.scheduler.tasks.len());
+            for (j, t) in core.scheduler.tasks.iter().enumerate() {
+                if t.state == TaskState::Empty { continue; }
+                let nm = core::str::from_utf8(&t.name).unwrap_or("?").trim_end_matches('\0');
+                crate::serial_println!("[STALL]   [{}] pid {} tgid {} parent {:?} {:?} wait={:?} wake_at={} name={}",
+                    j, t.pid, t.tgid, t.parent_pid, t.state, t.wait_reason, t.wake_tsc, nm);
+            }
+            x86_64::instructions::interrupts::without_interrupts(|| match core.scheduler.inbox.try_lock() {
+                None => crate::serial_println!("[STALL]   inbox: HELD (lock taken — cannot read)"),
+                Some(g) => {
+                    crate::serial_println!("[STALL]   inbox: free, {} queued", g.len());
+                    for t in g.iter() {
+                        crate::serial_println!("[STALL]     queued pid {} tgid {} parent {:?} {:?}",
+                            t.pid, t.tgid, t.parent_pid, t.state);
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Log who actually burned the CPU over the last governor cycle.
 ///
 /// "Something is pegging the CPU and cooking the laptop" is not a debuggable statement, and the trip
@@ -263,6 +365,7 @@ pub extern "C" fn nyx_task_manager_daemon() {
         // enough to care. Silence while healthy keeps the boot log readable, but the moment the
         // machine starts heating we get a per-second record of who is responsible — which survives
         // the trip below, unlike anything a userspace monitor could show.
+        stall_watch();
         let mut cur = [blank; CPU_TRACK];
         let cur_n = sample_tasks(&mut cur);
         cycle = cycle.wrapping_add(1);

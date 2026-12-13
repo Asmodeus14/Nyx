@@ -466,7 +466,9 @@ pub struct Scheduler {
     ///
     /// The lock is only ever taken to hand over or to drain, never on the scheduling hot path —
     /// `schedule` checks emptiness with a `try_lock` and skips it entirely in the common case.
-    pub inbox: spin::Mutex<Vec<Process>>,
+    /// IRQ-masking: taken from IF=1 paths (wait4's reap, for_each_live_task) as well as from the
+    /// tick and from fork at IF=0. A plain spinlock here was the M01 stall — see `irq_mutex`.
+    pub inbox: crate::irq_mutex::IrqMutex<Vec<Process>>,
 }
 
 /// Slots reserved per core, so `tasks` never reallocates.
@@ -483,7 +485,7 @@ impl Scheduler {
         Self {
             tasks: Vec::with_capacity(TASK_SLOTS),
             core_task_idx: [0; 32],
-            inbox: spin::Mutex::new(Vec::new()),
+            inbox: crate::irq_mutex::IrqMutex::new(Vec::new()),
         }
     }
 

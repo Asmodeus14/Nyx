@@ -24,6 +24,7 @@ pub mod mtrr;
 pub mod uaccess;
 pub mod tlb;
 pub mod percpu;
+pub mod irq_mutex;
 pub mod time;
 pub mod rtc;
 pub mod postmortem;
