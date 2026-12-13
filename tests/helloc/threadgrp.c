@@ -84,6 +84,43 @@ static void *idle_forever(void *arg) {
     return NULL;
 }
 
+// B4: workers stuck in ways that never return to the kernel on their own.
+static volatile unsigned long spin_counter;
+static void *spin_user(void *arg) {       // pure user-mode loop: no syscalls, ever
+    (void)arg;
+    for (;;) spin_counter++;
+    return NULL;
+}
+static void *sleep_long(void *arg) {      // one 60-second sleep
+    (void)arg;
+    struct timespec ts = { 60, 0 };
+    nanosleep(&ts, NULL);
+    return NULL;
+}
+static pthread_mutex_t never_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t never_cv = PTHREAD_COND_INITIALIZER;
+static void *wait_forever(void *arg) {    // a futex wait nobody will ever signal
+    (void)arg;
+    pthread_mutex_lock(&never_mu);
+    for (;;) pthread_cond_wait(&never_cv, &never_mu);
+    return NULL;
+}
+
+// Fork a child whose worker runs `fn`, whose main thread then calls exit(code). The worker must die
+// with it, promptly: the process is only reapable once every thread is gone.
+static void exit_with_stuck_worker(void *(*fn)(void *), int code, const char *what) {
+    pid_t c = fork();
+    if (c == 0) {
+        pthread_t th;
+        pthread_create(&th, NULL, fn, NULL);
+        sleep_ms(100);   // let the worker get stuck
+        exit(code);      // musl: exit_group
+    }
+    int got = reap(c, 3000);
+    check(got == code, what);
+    if (got != code) printf("        got %d (-2 = the worker outlived exit_group)\n", got);
+}
+
 int main(void) {
     printf("threadgrp: thread groups (getpid/gettid, exit_group, main-thread exit, kill)\n");
     fflush(stdout);
@@ -148,6 +185,28 @@ int main(void) {
         if (code == -2 || code == 99) printf("        got %d\n", code);
         errno = 0;
         check(kill(c, 0) < 0 && errno == ESRCH, "once reaped, it is gone");
+    }
+
+    printf("[exit_group ends threads that are stuck, promptly]\n");
+    fflush(stdout);
+    exit_with_stuck_worker(spin_user, 21, "a worker spinning in user code (no syscalls) dies within 3 s");
+    exit_with_stuck_worker(sleep_long, 22, "a worker in a 60 s nanosleep dies within 3 s");
+    exit_with_stuck_worker(wait_forever, 23, "a worker in pthread_cond_wait (futex) dies within 3 s");
+
+    printf("[kill(SIGKILL) reaches a thread spinning in user code]\n");
+    fflush(stdout);
+    {
+        pid_t c = fork();
+        if (c == 0) {
+            pthread_t th;
+            pthread_create(&th, NULL, spin_user, NULL);
+            spin_user(NULL);   // the main thread spins too
+        }
+        sleep_ms(150);
+        check(kill(c, SIGKILL) == 0, "kill(pid, SIGKILL)");
+        int code = reap(c, 3000);
+        check(code == -3 || code == 137, "both spinning threads die within 3 s (signalled / 128+9)");
+        if (code != -3 && code != 137) printf("        got %d\n", code);
     }
 
     printf("threadgrp: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");

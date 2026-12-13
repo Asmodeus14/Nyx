@@ -799,6 +799,33 @@ unsafe fn readiness_yield() {
 ///
 /// Terminating defaults DO interrupt: returning lets the dispatcher run the kill, which is the
 /// only way a `SIGTERM` reaches a process parked in `poll`.
+/// SIGKILL's bit in `sigpending`.
+const SIGKILL_BIT: u64 = 1u64 << (9 - 1);
+
+/// For every blocking loop, called AFTER the task has marked itself `Blocked` and BEFORE it yields.
+/// If SIGKILL is pending, it un-blocks the task and returns true: the loop must then stop and
+/// return, so the syscall-exit hook delivers the kill. (B4: group exit, kill(SIGKILL).)
+///
+/// The ORDER is the point. `start_group_exit` sets the pending bit, fences, then wakes the task if
+/// it is `Blocked`. This side sets `Blocked`, fences, then checks the bit. Whatever the interleaving,
+/// one of the two sees the other. Checking BEFORE marking itself `Blocked` would leave a window in
+/// which the killer finds the sibling not yet blocked and the sibling then sleeps until its
+/// deadline — forever, for an IPC or input wait.
+unsafe fn abort_block_if_killed() -> bool {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if GsBase::read().as_u64() == 0 { return false; }
+    let percpu = crate::percpu::current();
+    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    if curr_idx >= percpu.scheduler.tasks.len() { return false; }
+    let t = &mut percpu.scheduler.tasks[curr_idx];
+    if t.sigpending & SIGKILL_BIT != 0 {
+        t.state = crate::scheduler::TaskState::Ready;
+        t.wake_tsc = 0;
+        return true;
+    }
+    false
+}
+
 unsafe fn signal_would_interrupt() -> bool {
     // Same two guards `deliver_pending_signal` opens with: before percpu is live there is no task
     // to have signals, and reading GsBase-relative state then would fault.
@@ -1271,6 +1298,8 @@ fn start_group_exit(tgid: u64, me: u64, code: i64) {
         if t.group_exit_code.is_none() { t.group_exit_code = Some(code); }
         if t.pid != me {
             t.sigpending |= sigkill;
+            // Pairs with abort_block_if_killed: the bit is visible before we look at the state.
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
             if t.state == crate::scheduler::TaskState::Blocked {
                 t.wake_tsc = 0;
                 t.state = crate::scheduler::TaskState::Ready;
@@ -1593,11 +1622,40 @@ pub extern "C" fn timer_context_switch(current_rsp: u64) -> u64 {
     crate::schedstats::with(|s| s.involuntary += 1);
 
     let percpu = crate::percpu::current();
-    
+
     // Increment the tick counter BEFORE we schedule a new task
     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
     if curr_idx < percpu.scheduler.tasks.len() {
         percpu.scheduler.tasks[curr_idx].cpu_ticks += 1;
+    }
+
+    // B4: SIGKILL for a task interrupted in USER mode. Signals are otherwise only acted on when a
+    // syscall returns, so a sibling spinning in user code (no syscalls) outlived its group's
+    // exit_group indefinitely. Every core takes this tick, so it dies within one tick on whichever
+    // core it runs — no IPI needed. It is killed exactly as the syscall-exit path does it: by
+    // re-entering the dispatcher as exit_group(128+9), which ends by enabling interrupts and halting
+    // until the next tick switches away for good (the nested tick interrupts KERNEL code, so this
+    // check does not fire again).
+    //
+    // Frame layout (timer_interrupt_stub): [current_rsp] holds a pointer to the 15 saved GPRs,
+    // followed by the hardware frame RIP, CS, RFLAGS, RSP, SS — so CS is 16 qwords in.
+    if curr_idx < percpu.scheduler.tasks.len()
+        && percpu.scheduler.tasks[curr_idx].sigpending & SIGKILL_BIT != 0
+    {
+        let cs = unsafe {
+            let regs = *(current_rsp as *const u64);
+            *((regs + 16 * 8) as *const u64)
+        };
+        if cs & 3 == 3 {
+            crate::serial_println!("[SIG] 9 — killing pid {} in user mode (timer)",
+                percpu.scheduler.tasks[curr_idx].pid);
+            let mut f = SyscallStackFrame {
+                r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+                rdi: 128 + 9, rsi: 0, rbp: 0, rdx: 0, rcx: 0, rbx: 0, rax: 231, user_rsp: 0,
+            };
+            syscall_dispatch_inner(&mut f);
+            unreachable!("exit_group returned");
+        }
     }
     // ------------------------------------
 
@@ -4816,6 +4874,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
                         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
+                        if abort_block_if_killed() { break; }
                         core::arch::asm!("int 0x41");
                         if crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed) >= wake_ms { break; }
                         x86_64::instructions::hlt();
@@ -4877,6 +4936,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
                             core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                             percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
+                            if abort_block_if_killed() {
+                                percpu.scheduler.tasks[curr_idx].futex_addr = 0;
+                                ret = EINTR;
+                                break;
+                            }
 
                             core::arch::asm!("int 0x41");
 
@@ -5001,6 +5065,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
                         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
+                        if abort_block_if_killed() { result = EINTR as u64; break; }
                         core::arch::asm!("int 0x41");
                         x86_64::instructions::hlt();
                     }
@@ -6047,6 +6112,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         task.state = crate::scheduler::TaskState::Blocked;
                     }
+                    if abort_block_if_killed() { frame.rax = 0; break; }
                     core::arch::asm!("int 0x41");
                 }
                 x86_64::instructions::interrupts::disable();
@@ -6934,7 +7000,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         task.state = crate::scheduler::TaskState::Blocked;
                     }
-                    
+                    if abort_block_if_killed() { break; }
+
                     // 2. Yield the CPU
                     core::arch::asm!("int 0x41"); 
                     
@@ -7133,6 +7200,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         // with no wake time, and nothing ever woke it (M2-T3, found by M01: wait4 never returned).
                         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                         task.state = crate::scheduler::TaskState::Blocked;
+                        if abort_block_if_killed() { frame.rax = 0; break; }
 
                         core::arch::asm!("int 0x41");
 
