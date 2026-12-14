@@ -563,29 +563,30 @@ impl Scheduler {
         // `try_lock`, and only when a handover is actually pending: this runs on every tick of
         // every core, and blocking here would put a cross-core lock on the scheduling hot path.
         // Missing a handover costs one tick — the next pass picks it up.
-        // Take the whole queue out under the lock and release it immediately, rather than holding
-        // it across the slot search. Shorter critical section, and it keeps the lock off the path
-        // that another core may be spinning on.
-        let taken = {
-            let mut pending = match self.inbox.try_lock() {
-                Some(g) if !g.is_empty() => g,
-                _ => return,
-            };
-            core::mem::take(&mut *pending)
+        //
+        // ★ The lock is HELD until every task is in `tasks` (or back in the inbox). This used to
+        // take the queue out and release the lock first, so for a moment a new thread was in
+        // NEITHER place. A "am I the last thread?" scan on another core in that window missed
+        // it: the main thread of a process that had just created a worker believed it was alone,
+        // tore the address space down and became reapable while the worker still existed
+        // (threadgrp, "the main thread leaves first"; the same family as the original B14 hang).
+        // The scanners take this lock FIRST and hold it across the owner's `tasks` too (see
+        // for_each_live_task), so a task in transit is always visible to them.
+        //
+        // The raw pointer only splits the borrow: the guard covers `self.inbox` while
+        // `alloc_slot` takes `&mut self` to reach `tasks`. They are different fields.
+        let inbox: *const crate::irq_mutex::IrqMutex<Vec<Process>> = &self.inbox;
+        let mut pending = match unsafe { (*inbox).try_lock() } {
+            Some(g) if !g.is_empty() => g,
+            _ => return,
         };
-
-        let mut rejected = Vec::new();
+        let taken = core::mem::take(&mut *pending);
         for task in taken {
             match self.alloc_slot(task) {
                 Ok(_) => crate::schedstats::with(|s| s.migrations += 1),
                 // Full. Kept, not dropped — dropping a `Process` here would make a process vanish.
-                Err(t) => rejected.push(t),
+                Err(t) => pending.push(t),
             }
-        }
-        if !rejected.is_empty() {
-            // Blocking `lock` on this rare path: a `try_lock` that failed would drop the tasks it
-            // is trying to preserve, which is the one outcome this whole branch exists to avoid.
-            self.inbox.lock().extend(rejected);
         }
     }
 

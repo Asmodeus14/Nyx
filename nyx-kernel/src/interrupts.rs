@@ -1234,18 +1234,19 @@ fn for_each_live_task(mut f: impl FnMut(&mut crate::process::Process)) {
         if let Some(cores) = &mut crate::percpu::PER_CPU {
             let active = active.clamp(1, cores.len());
             for core in cores[..active].iter_mut() {
+                // ★ The INBOX lock first, held across this core's `tasks` as well. `place_task`
+                // hands a new task to a less busy core through its inbox, and `drain_inbox` moves
+                // it into `tasks` while holding the same lock. Scanning `tasks` alone missed a
+                // thread created a moment ago (the intermittent B14 hang); scanning `tasks` and
+                // THEN the inbox missed one caught mid-move between the two. Holding the lock
+                // over both, a task is always in exactly one place we look.
+                let mut inbox = core.scheduler.inbox.lock();
                 for t in core.scheduler.tasks.iter_mut() {
                     if t.state != crate::scheduler::TaskState::Empty {
                         f(t);
                     }
                 }
-                // ★ And the INBOX. `place_task` hands a new task to a less busy core through its
-                // inbox, where it waits until that core's next tick adopts it. A scan of `tasks`
-                // alone cannot see it, so a thread created a moment ago looked nonexistent: a
-                // main thread that called pthread_exit right after pthread_create believed it was
-                // the LAST thread, tore down the address space under the new one, and was reaped
-                // at once (the intermittent B14 hang, found by tests/helloc/threadgrp.c).
-                for t in core.scheduler.inbox.lock().iter_mut() {
+                for t in inbox.iter_mut() {
                     if t.state != crate::scheduler::TaskState::Empty {
                         f(t);
                     }
@@ -5002,6 +5003,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     if let Some(cores) = &mut crate::percpu::PER_CPU {
                         let mut running_groups: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
                         for i in 0..active {
+                            // Inbox lock first and held over `tasks` too, so a thread being moved
+                            // from one to the other is seen (see for_each_live_task). A thread in
+                            // an inbox is running as far as its process is concerned.
+                            let inbox = cores[i].scheduler.inbox.lock();
                             for t in cores[i].scheduler.tasks.iter() {
                                 if t.state != crate::scheduler::TaskState::Empty
                                     && t.state != crate::scheduler::TaskState::Zombie
@@ -5009,9 +5014,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                                     running_groups.push(t.tgid);
                                 }
                             }
-                            // A thread still waiting in an inbox is running as far as its process
-                            // is concerned (see for_each_live_task).
-                            for t in cores[i].scheduler.inbox.lock().iter() {
+                            for t in inbox.iter() {
                                 if t.state != crate::scheduler::TaskState::Empty {
                                     running_groups.push(t.tgid);
                                 }
