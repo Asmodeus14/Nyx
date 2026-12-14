@@ -179,6 +179,40 @@ int main(void) {
     }
     close(a); close(b); close(s); close(s2);
 
+    // The one case that needs a real network: what Ladybird's resolver does. A DNS query for
+    // example.com (type A) to a public resolver, a timed blocking recvfrom, and the answer checked
+    // for the right transaction ID, the response bit, and the resolver as sender. With no link
+    // (QEMU), nothing comes back within the timeout and this is a skip, not a failure.
+    section("a real DNS query over UDP (needs a network)");
+    static const unsigned char q[] = {
+        0x4e, 0x59, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // id 0x4e59, RD, 1 question
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01,
+    };
+    const char *resolvers[] = { "1.1.1.1", "8.8.8.8" };
+    int answered = 0;
+    for (int i = 0; i < 2 && !answered; i++) {
+        int d = socket(AF_INET, SOCK_DGRAM, 0);
+        struct timeval three = { 3, 0 };
+        setsockopt(d, SOL_SOCKET, SO_RCVTIMEO, &three, sizeof three);
+        struct sockaddr_in rs = sin_of(resolvers[i], 53);
+        if (sendto(d, q, sizeof q, 0, (struct sockaddr *)&rs, sizeof rs) != (ssize_t)sizeof q) { close(d); continue; }
+        unsigned char ans[512];
+        memset(&from, 0, sizeof from);
+        fl = sizeof from;
+        r = (int)recvfrom(d, ans, sizeof ans, 0, (struct sockaddr *)&from, &fl);
+        if (r > 0) {
+            answered = 1;
+            printf("        %s answered %d bytes\n", resolvers[i], r);
+            check(r >= 12 && ans[0] == 0x4e && ans[1] == 0x59, "the reply carries our transaction ID");
+            check(r >= 12 && (ans[2] & 0x80) && (ans[3] & 0x0f) == 0, "it is a response with no error (RCODE 0)");
+            check(r >= 12 && ((ans[6] << 8) | ans[7]) >= 1, "with at least one answer record");
+            check(from.sin_addr.s_addr == rs.sin_addr.s_addr && ntohs(from.sin_port) == 53,
+                  "recvfrom names the resolver as the sender");
+        }
+        close(d);
+    }
+    if (!answered) printf("  skip  no DNS reply from 1.1.1.1 or 8.8.8.8 within 3 s (no network?)\n");
+
     printf("udpprobe: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     fflush(stdout);
     return failures ? 1 : 0;
