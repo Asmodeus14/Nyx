@@ -106,15 +106,16 @@ Enough of Linux's ABI for Rust `std` (via Nyx's PAL) and **musl** to run unmodif
 | Area | Numbers |
 |---|---|
 | Files | 0 read · 1 write · 2 open *(Nyx form: `ptr, len, flags`)* · 3 close · 4 stat · 5 fstat · 6 lstat · 8 lseek · 16 ioctl · 17/18 pread64/pwrite64 · 19 readv · 20 writev · 21 access · 72 fcntl *(F_GETFD/F_SETFD/F_DUPFD_CLOEXEC are real)* · 74/75 fsync/fdatasync *(nothing to flush: lwext4 writes through)* · 95 umask · 257 openat · 262 newfstatat |
-| Directories / paths | 79 getcwd · 80 chdir · 82 rename · 83 mkdir · 84 rmdir · 87 unlink · 88 symlink · 217 getdents64 · 263 unlinkat |
+| Directories / paths | 79 getcwd · 80 chdir · 82 rename · 83 mkdir · 84 rmdir · 87 unlink · 88 symlink · 266 symlinkat *(target stored verbatim)* · 89 readlink · 267 readlinkat *(`/proc/self/exe` answered from the task's exe path; there is no procfs)* · 217 getdents64 · 263 unlinkat · 258 mkdirat · 264 renameat · 316 renameat2 *(NOREPLACE only)* · 269 faccessat · 439 faccessat2 · 137 statfs · 138 fstatfs · 90/91/268 chmod/fchmod/fchmodat · 280 utimensat *(accepted, not stored: no modes or mtimes)* · 73 flock *(always granted, no lock table)* · 40 sendfile |
 | Descriptors / IPC | 22 pipe · 293 pipe2 · 32 dup · 33 dup2 · 292 dup3 · 53 socketpair — close-on-exec is tracked per fd (`Process::cloexec`) and applied by execve |
-| Readiness | 7 poll · 23 select — both return `EINTR` when a caught signal arrives |
-| Memory | 9 mmap · 10 mprotect · 11 munmap · 12 brk *(stub)* |
+| Readiness | 7 poll · 23 select · 271 ppoll · 270 pselect6 — all return `EINTR` when a caught signal arrives; the p-variants' temporary mask is restored before delivery (differs from Linux) |
+| Memory | 9 mmap · 10 mprotect · 11 munmap · 12 brk *(stub)* · 28 madvise *(DONTNEED/FREE zero private pages, CoW-safe; MAP_SHARED kept; other advice is a hint)* |
 | Processes / threads | 56 clone · 57 fork · 58 *spawn_thread (Nyx-specific)* · 59 execve *(POSIX: path, argv, envp — Nyx apps use native 579)* · 60 exit · 231 exit_group · 61 wait4 · 39 getpid · 186 gettid · 110 getppid · 157 prctl *(PDEATHSIG, NAME)* · 158 arch_prctl · 218 set_tid_address · 24 sched_yield · 202 futex |
 | Signals | 13 rt_sigaction · 14 rt_sigprocmask · 15 rt_sigreturn · 62 kill · 200 tkill · 234 tgkill · 131 sigaltstack |
-| Time | 35 nanosleep · 228 clock_gettime · 229 clock_getres · 230 clock_nanosleep |
+| Time | 35 nanosleep · 96 gettimeofday · 228 clock_gettime · 229 clock_getres · 230 clock_nanosleep |
 | Network | 41 socket · 42 connect · 44 sendto · 45 recvfrom · 46 sendmsg · 47 recvmsg *(SCM_RIGHTS on socketpairs: up to 253 fds per message, delivered with the bytes they were sent with)* · 49 bind *(UDP rebinds; TCP records the local port)* · 51 getsockname · 52 getpeername · 54 setsockopt · 55 getsockopt |
 | Identity / system | 102 getuid · 104 getgid · 107 geteuid · 108 getegid · 118 getresuid · 120 getresgid *(all 0: one user)* · 63 uname · 97 getrlimit · 302 prlimit64 · 99 sysinfo |
+| CPUs / threads | 204 sched_getaffinity *(every active core)* · 203 sched_setaffinity *(accepted, not applied)* · 309 getcpu · 273 set_robust_list *(accepted; robust lists not walked)* · 324 membarrier *(QUERY reports none supported)* · 98 getrusage *(zeros)* |
 | Misc | 318 getrandom |
 
 ### Nyx native (501–579)

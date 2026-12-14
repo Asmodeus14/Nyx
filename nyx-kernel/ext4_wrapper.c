@@ -221,6 +221,12 @@ int nyx_fs_symlink(const char* target, const char* path) {
     return ext4_fsymlink(target, path) == EOK ? 1 : 0;
 }
 
+// The target text of a symlink, NOT NUL-terminated (readlink(2) semantics). 1 on success with the
+// byte count in *out_len; 0 if the path is missing or not a symlink.
+int nyx_fs_readlink(const char* path, char* buf, size_t bufsize, size_t* out_len) {
+    return ext4_readlink(path, buf, bufsize, out_len) == EOK ? 1 : 0;
+}
+
 // type: 0 = any, otherwise an EXT4_DE_* constant (EXT4_DE_DIR = 2, EXT4_DE_REG_FILE = 1).
 int nyx_fs_exists(const char* path, int type) {
     return ext4_inode_exist(path, type) == EOK ? 1 : 0;

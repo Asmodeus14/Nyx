@@ -89,6 +89,7 @@ pub trait FileSystem: Send + Sync {
     fn remove_dir(&mut self, _path: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn rename(&mut self, _from: &str, _to: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn symlink(&mut self, _target: &str, _path: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
+    fn readlink(&self, _path: &str) -> Result<String, FsError> { Err(FsError::Unsupported) }
 
     // 🔥 MILESTONE 1.7: Sync/Flush to commit Journal to physical disk
     fn sync(&mut self) -> Result<(), FsError> { Ok(()) }
@@ -386,6 +387,15 @@ impl VirtualFileSystem {
             }
         }
         false
+    }
+
+    /// The target text of the symlink at `path`, verbatim. `None` if it is missing, not a link, or
+    /// on a driver without links.
+    pub fn readlink(&self, path: &str) -> Option<String> {
+        let (mount_point, rel_path) = self.resolve_mount(path)?;
+        let mounts = self.mounts.lock();
+        let driver = mounts.get(&mount_point)?;
+        driver.readlink(&rel_path).ok()
     }
 }
 

@@ -1226,6 +1226,71 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     freed
 }
 
+/// `madvise(MADV_DONTNEED)` on a range of the CURRENT address space: afterwards every PRIVATE page
+/// in it reads back as zeros, as Linux guarantees for anonymous private memory. LibGC depends on
+/// it (it decommits free heap blocks this way and aborts if madvise fails).
+///
+/// Per page:
+/// - not present: skipped (Linux would say ENOMEM for a hole; returned as `Err` after the pass,
+///   with every mapped page still handled, so a caller that ignores the error loses nothing);
+/// - `PTE_SHARED_RC` (MAP_SHARED) or not a counted user leaf (MMIO, SHM, framebuffer): KEPT —
+///   discarding a shared mapping re-reads the backing object, it does not zero it;
+/// - WRITABLE and not CoW: exclusively ours by the `protect_user_range` invariant, so zeroed in
+///   place through the physical map (no user-address write, so no fault under the lock);
+/// - anything else (CoW, or read-only and possibly shared after fork): REPLACED by a fresh zeroed
+///   frame. Zeroing it in place would wipe the other process's copy. A CoW page's replacement is
+///   exclusive, so it becomes plainly writable. The old frames lose one reference each, only after
+///   the TLB shootdown, exactly as `unmap_user_pages` does.
+///
+/// Nyx has no demand paging, so this zeroes rather than frees: the memory stays committed.
+pub fn discard_user_range(start: u64, num_pages: usize) -> Result<(), &'static str> {
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let mut hole = false;
+    let mut replaced: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
+    {
+        let mut lock = MEMORY_MANAGER.lock();
+        let system = lock.as_mut().ok_or("Memory System not initialized")?;
+        let offset = unsafe { PHYS_MEM_OFFSET };
+        for i in 0..num_pages {
+            let v = start + (i as u64) * 4096;
+            let pte = match unsafe { pte_for(cr3, v) } { Some(p) => p, None => { hole = true; continue; } };
+            let e = unsafe { *pte };
+            if e & 0x4 == 0 { hole = true; continue; } // not USER: not the caller's memory
+            if !is_counted_user_leaf(e) || e & PTE_SHARED_RC != 0 { continue; }
+            if e & PTE_WRITABLE != 0 && e & PTE_COW == 0 {
+                unsafe { core::ptr::write_bytes(((e & PHYS_MASK) + offset) as *mut u8, 0, 4096); }
+                continue;
+            }
+            let frame = match system.frame_allocator.allocate_frame() {
+                Some(f) => f,
+                None => return Err("out of physical memory"),
+            };
+            let phys = frame.start_address().as_u64();
+            unsafe { core::ptr::write_bytes((phys + offset) as *mut u8, 0, 4096); }
+            let mut ne = (e & !PHYS_MASK) | phys;
+            if e & PTE_COW != 0 { ne = (ne & !PTE_COW) | PTE_WRITABLE; }
+            replaced.push((e & PHYS_MASK, e & PTE_COW != 0));
+            unsafe {
+                *pte = ne;
+                core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        // Other cores may still hold the OLD frame in their TLBs (a sibling thread): flush them
+        // before any reference is dropped. Unacked = leak, never reuse (see unmap_user_pages).
+        if crate::tlb::shootdown(cr3, start, num_pages as u64) {
+            let mut lock = MEMORY_MANAGER.lock();
+            if let Some(system) = lock.as_mut() {
+                for (phys, was_cow) in replaced {
+                    system.frame_allocator.release_frame(PhysFrame::containing_address(PhysAddr::new(phys)), was_cow);
+                }
+            }
+        }
+    }
+    if hole { Err("unmapped page in range") } else { Ok(()) }
+}
+
 /// One zeroed frame for a memfd. It starts with refcount 1, which is the MEMFD's own reference:
 /// the frame lives while the memfd holds it or any mapping does.
 pub fn alloc_zeroed_frame() -> Option<u64> {

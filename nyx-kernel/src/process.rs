@@ -499,6 +499,10 @@ pub struct Process {
     /// by `execve`, which is the whole point: it describes the program currently running, not the
     /// one that launched it.
     pub launch_arg: alloc::string::String,
+    /// Absolute path of the executable this process is running, for `readlink("/proc/self/exe")`
+    /// (Ladybird's `current_executable_path`, which it uses to find its helper processes). Set by
+    /// `execve`, inherited by fork and by threads; empty for kernel tasks and anything never exec'd.
+    pub exe_path: alloc::string::String,
     /// Userspace address to zero and futex-wake when this THREAD exits (`set_tid_address`, and
     /// `CLONE_CHILD_CLEARTID` once clone grows flags). This is the mechanism `pthread_join` is built
     /// on: the joiner futex-waits on this word, and the exiting thread clearing it is the wakeup.
@@ -582,6 +586,7 @@ impl Process {
             umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
+            exe_path: alloc::string::String::new(),
             clear_child_tid: 0,
             sigactions: alloc::vec![[0u64; 4]; 64],
             sigmask: 0,
@@ -622,6 +627,7 @@ impl Process {
             umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
+            exe_path: alloc::string::String::new(),
             clear_child_tid: 0,
             sigactions: alloc::vec![[0u64; 4]; 64],
             sigmask: 0,
@@ -672,6 +678,7 @@ impl Process {
             umask: 0o022,
             cwd: alloc::string::String::from("/"),
             launch_arg: alloc::string::String::new(),
+            exe_path: alloc::string::String::new(),
             clear_child_tid: 0,
             sigactions: alloc::vec![[0u64; 4]; 64],
             sigmask: 0,

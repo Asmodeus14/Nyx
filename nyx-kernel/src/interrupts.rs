@@ -606,6 +606,50 @@ const POLLNVAL: i16 = 0x020;
 /// to a single 64-bit word. The fd table is 32 entries today, so this is already generous.
 const POLL_MAX: usize = 64;
 
+/// ppoll/pselect6's temporary signal mask: installed for the duration of the wait and restored
+/// when this is dropped, which covers every early `return` in the poll/select arms.
+///
+/// Known difference from Linux: a signal that interrupts the wait is NOT delivered under the
+/// temporary mask. Linux keeps that mask until the handler has run (saved_sigmask); here the old
+/// mask is back before the return path delivers signals, so a signal the old mask blocks stays
+/// pending (the call still returns EINTR). Ladybird's event loop uses plain poll plus a wake pipe,
+/// so it never depends on that window.
+struct SigmaskGuard { old: u64 }
+
+impl SigmaskGuard {
+    /// `Ok(None)` for a NULL set (no change, as both syscalls specify).
+    fn install(set_ptr: u64, set_size: u64) -> Result<Option<SigmaskGuard>, i64> {
+        if set_ptr == 0 { return Ok(None); }
+        if set_size != 8 { return Err(EINVAL); }
+        let set = crate::uaccess::read_user::<u64>(set_ptr).ok_or(EFAULT)?;
+        let undeniable = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
+        let percpu = crate::percpu::current();
+        let idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+        if idx >= percpu.scheduler.tasks.len() { return Err(ESRCH); }
+        let old = percpu.scheduler.tasks[idx].sigmask;
+        percpu.scheduler.tasks[idx].sigmask = set & !undeniable;
+        Ok(Some(SigmaskGuard { old }))
+    }
+}
+
+impl Drop for SigmaskGuard {
+    fn drop(&mut self) {
+        // Looked up again: the wait yielded, and the task Vec may have moved since install.
+        let percpu = crate::percpu::current();
+        let idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+        if idx < percpu.scheduler.tasks.len() { percpu.scheduler.tasks[idx].sigmask = self.old; }
+    }
+}
+
+/// A user `struct timespec*` as a poll timeout in ms: NULL is -1 (forever), and a fraction of a
+/// millisecond rounds UP so a short wait is never turned into a busy poll of 0.
+fn timespec_timeout_ms(ptr: u64) -> Result<i64, i64> {
+    if ptr == 0 { return Ok(-1); }
+    let ts = crate::uaccess::read_user::<[i64; 2]>(ptr).ok_or(EFAULT)?;
+    if ts[0] < 0 || ts[1] < 0 || ts[1] >= 1_000_000_000 { return Err(EINVAL); }
+    Ok(ts[0].saturating_mul(1000).saturating_add((ts[1] + 999_999) / 1_000_000))
+}
+
 /// Sample readiness for a set of descriptors, retaining nothing.
 ///
 /// Writes one entry per requested fd: `None` if it is not open, else `(readable, writable, hup)`.
@@ -2571,6 +2615,36 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rax = 0;
         },
 
+        28 => { // SYS_MADVISE(addr, len, advice)
+            // ★ Not optional for Ladybird: LibGC decommits free heap blocks with MADV_DONTNEED and
+            // hits VERIFY_NOT_REACHED if madvise fails (BlockAllocator.cpp). mimalloc and musl's
+            // allocator call it too, but ignore failure.
+            //
+            // DONTNEED and FREE both zero the private pages (see memory::discard_user_range):
+            // FREE only PERMITS discarding, so zeroing is a valid FREE as well, and it makes the
+            // two behave identically, which is simpler to reason about than a lazy variant.
+            // Every other advice is a hint, accepted and ignored, as Linux does for the ones it
+            // does not act on. Advice that changes semantics in ways Nyx cannot honour
+            // (MADV_REMOVE 9, MADV_DONTFORK 10, MADV_WIPEONFORK 18) is EINVAL rather than a lie.
+            const MADV_DONTNEED: u64 = 4;
+            const MADV_FREE: u64 = 8;
+            let (addr, len, advice) = (arg1, arg2 as usize, arg3);
+            if addr & 0xFFF != 0 { frame.rax = EINVAL as u64; return; }
+            if len == 0 { frame.rax = 0; return; }
+            if !is_valid_user_ptr(addr as *const u8, len) { frame.rax = ENOMEM as u64; return; }
+            frame.rax = match advice {
+                MADV_DONTNEED | MADV_FREE => {
+                    match crate::memory::discard_user_range(addr, (len + 0xFFF) / 0x1000) {
+                        Ok(()) => 0,
+                        Err(_) => ENOMEM as u64, // a hole in the range; the mapped pages WERE handled
+                    }
+                }
+                9 | 10 | 18 => EINVAL as u64,
+                0..=100 => 0, // NORMAL, RANDOM, SEQUENTIAL, WILLNEED, HUGEPAGE, ...: hints
+                _ => EINVAL as u64,
+            };
+        },
+
         17 | 18 => { // SYS_PREAD64 / SYS_PWRITE64(fd, buf, count, offset)
             // Positional I/O. Only meaningful for a real file: a pipe or socket has no offset to
             // seek to, and POSIX says ESPIPE for exactly that — the same answer lseek already
@@ -3200,6 +3274,99 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             }
         },
 
+        258 => { // SYS_MKDIRAT(dirfd, path, mode)
+            frame.rax = match at_path(arg1 as i64, arg2) { Ok(p) => do_mkdir(&p), Err(e) => e } as u64;
+        },
+
+        264 | 316 => { // SYS_RENAMEAT(olddirfd, old, newdirfd, new) / SYS_RENAMEAT2(..., flags)
+            const RENAME_NOREPLACE: u64 = 1;
+            let flags = if id == 316 { arg5 } else { 0 };
+            // RENAME_EXCHANGE (2) and RENAME_WHITEOUT (4) have no implementation underneath.
+            if flags & !RENAME_NOREPLACE != 0 { frame.rax = EINVAL as u64; return; }
+            frame.rax = match (at_path(arg1 as i64, arg2), at_path(arg3 as i64, arg4)) {
+                (Ok(from), Ok(to)) => do_rename(&from, &to, flags & RENAME_NOREPLACE != 0),
+                (Err(e), _) | (_, Err(e)) => e,
+            } as u64;
+        },
+
+        269 | 439 => { // SYS_FACCESSAT(dirfd, path, mode) / SYS_FACCESSAT2(..., flags)
+            // As access(2): no permission model, so the question answered is "does it exist".
+            frame.rax = match at_path(arg1 as i64, arg2) {
+                Ok(p) => if crate::vfs::VFS.stat(&p).is_some() { 0 } else { ENOENT },
+                Err(e) => e,
+            } as u64;
+        },
+
+        137 => { // SYS_STATFS(path, *statfs)
+            frame.rax = match at_path(AT_FDCWD, arg1) {
+                Ok(p) => if crate::vfs::VFS.stat(&p).is_some() { write_statfs(Some(&p), arg2) } else { ENOENT },
+                Err(e) => e,
+            } as u64;
+        },
+
+        138 => { // SYS_FSTATFS(fd, *statfs)
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() || arg1 as usize >= FD_MAX { frame.rax = EBADF as u64; return; }
+            let path = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], arg1 as usize) {
+                Some(FileDescriptor::File(f)) => Some(f.path.clone()),
+                Some(_) => None, // pipe, socket, memfd: no filesystem behind it
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            frame.rax = write_statfs(path.as_deref(), arg2) as u64;
+        },
+
+        90 | 91 | 268 => { // SYS_CHMOD(path, mode) / SYS_FCHMOD(fd, mode) / SYS_FCHMODAT(dirfd, path, mode)
+            // Accepted and not stored: Nyx has no permission model (modes are not enforced, and
+            // the ext4 driver does not write them). The target must exist, so a typo still fails.
+            frame.rax = match id {
+                91 => if fd_is_open(arg1) { 0 } else { EBADF },
+                90 => match at_path(AT_FDCWD, arg1) { Ok(p) => if crate::vfs::VFS.stat(&p).is_some() { 0 } else { ENOENT }, Err(e) => e },
+                _ => match at_path(arg1 as i64, arg2) { Ok(p) => if crate::vfs::VFS.stat(&p).is_some() { 0 } else { ENOENT }, Err(e) => e },
+            } as u64;
+        },
+
+        280 => { // SYS_UTIMENSAT(dirfd, path, times[2], flags)
+            // Accepted, times NOT applied: the ext4 glue has no setter, and file mtimes already
+            // read back as zero everywhere. A NULL path is futimens(dirfd).
+            frame.rax = if arg2 == 0 {
+                if fd_is_open(arg1) { 0 } else { EBADF }
+            } else {
+                match at_path(arg1 as i64, arg2) { Ok(p) => if crate::vfs::VFS.stat(&p).is_some() { 0 } else { ENOENT }, Err(e) => e }
+            } as u64;
+        },
+
+        73 => { // SYS_FLOCK(fd, op)
+            // Always granted, never held. Ladybird uses it only for the UI's single-instance lock
+            // (BrowserProcess.cpp), so two browsers started at once would both believe they are
+            // the only one. Advisory locks between processes need a lock table nobody has yet.
+            const LOCK_SH: u64 = 1; const LOCK_EX: u64 = 2; const LOCK_NB: u64 = 4; const LOCK_UN: u64 = 8;
+            let op = arg2 & !LOCK_NB;
+            frame.rax = if !fd_is_open(arg1) { EBADF as u64 }
+                else if op != LOCK_SH && op != LOCK_EX && op != LOCK_UN { EINVAL as u64 }
+                else { 0 };
+        },
+
+        40 => { // SYS_SENDFILE(out_fd, in_fd, *offset, count)
+            frame.rax = sys_sendfile(arg1 as usize, arg2 as usize, arg3, arg4 as usize) as u64;
+        },
+
+        96 => { // SYS_GETTIMEOFDAY(*timeval, *timezone)
+            // CLOCK_REALTIME's source (whole seconds from the RTC plus the `time sync` correction),
+            // so the two clocks agree. The timezone is obsolete; zeroed, as Linux does.
+            if arg1 != 0 {
+                let sec = rtc_packed_to_unix(crate::rtc::read_packed())
+                    + REALTIME_OFFSET_SECS.load(Ordering::Relaxed);
+                let tv = [sec, 0i64];
+                if unsafe { crate::uaccess::copy_to_user(arg1, tv.as_ptr() as *const u8, 16) }.is_err() {
+                    frame.rax = EFAULT as u64; return;
+                }
+            }
+            if arg2 != 0 && unsafe { crate::uaccess::copy_to_user(arg2, [0u8; 8].as_ptr(), 8) }.is_err() {
+                frame.rax = EFAULT as u64; return;
+            }
+            frame.rax = 0;
+        },
+
         82 => { // SYS_RENAME(old_cstr, new_cstr)
             let from = match unsafe { user_cstr(arg1) } {
                 Some(p) => p,
@@ -3227,15 +3394,67 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rax = if ok { 0 } else { EACCES as u64 };
         },
 
-        88 => { // SYS_SYMLINK(target_cstr, linkpath_cstr)
-            let target = match unsafe { user_cstr(arg1) } {
+        89 | 267 => { // SYS_READLINK(path, buf, bufsiz) / SYS_READLINKAT(dirfd, path, buf, bufsiz)
+            // Ladybird's current_executable_path is readlink("/proc/self/exe"); it fails on any
+            // error but EINVAL, and it is how a Ladybird process finds its helper executables.
+            // There is no procfs: that one path is answered from the task's exe_path. Everything
+            // else is a real ext4 symlink, or EINVAL for a path that exists but is not one.
+            let (dirfd, pathp, buf, bufsiz) = if id == 89 {
+                (AT_FDCWD, arg1, arg2, arg3 as i64)
+            } else {
+                (arg1 as i64, arg2, arg3, arg4 as i64)
+            };
+            if bufsiz <= 0 { frame.rax = EINVAL as u64; return; }
+            let raw = match unsafe { user_cstr_raw(pathp) } {
                 Some(p) => p,
                 None => { frame.rax = EFAULT as u64; return; }
             };
-            let target = target.as_str();
-            let path = match unsafe { user_cstr(arg2) } {
-                Some(p) => p,
+            let path = match unsafe { resolve_at(dirfd, &raw) } {
+                Some(p) => normalize_abs(&p),
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            let target = if path == "/proc/self/exe" {
+                let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+                if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = ENOENT as u64; return; }
+                let exe = percpu.scheduler.tasks[curr_idx].exe_path.clone();
+                if exe.is_empty() { frame.rax = ENOENT as u64; return; }
+                exe
+            } else {
+                match crate::vfs::VFS.stat(&path) {
+                    None => { frame.rax = ENOENT as u64; return; }
+                    Some(st) if !st.is_symlink() => { frame.rax = EINVAL as u64; return; }
+                    Some(_) => match crate::vfs::VFS.readlink(&path) {
+                        Some(t) => t,
+                        None => { frame.rax = EIO as u64; return; }
+                    },
+                }
+            };
+            // Truncated silently to bufsiz and never NUL-terminated: readlink(2)'s contract.
+            let n = target.len().min(bufsiz as usize);
+            frame.rax = match unsafe { crate::uaccess::copy_to_user(buf, target.as_ptr(), n) } {
+                Ok(()) => n as u64,
+                Err(()) => EFAULT as u64,
+            };
+        },
+
+        88 | 266 => { // SYS_SYMLINK(target, linkpath) / SYS_SYMLINKAT(target, newdirfd, linkpath)
+            // ★ The TARGET is raw, never resolved: a symlink stores its text verbatim, and a
+            // relative target is relative to the LINK's directory when followed, not to the cwd of
+            // whoever created it. This used user_cstr, so symlink("x", "/mnt/nvme/l") from cwd "/"
+            // stored "/x" (found by sysprobe: a 15-byte target read back as 16 bytes).
+            let target = match unsafe { user_cstr_raw(arg1) } {
+                Some(p) if !p.is_empty() => p,
+                Some(_) => { frame.rax = ENOENT as u64; return; }
                 None => { frame.rax = EFAULT as u64; return; }
+            };
+            let target = target.as_str();
+            let path = if id == 88 {
+                match unsafe { user_cstr(arg2) } {
+                    Some(p) => p,
+                    None => { frame.rax = EFAULT as u64; return; }
+                }
+            } else {
+                match at_path(arg2 as i64, arg3) { Ok(p) => p, Err(e) => { frame.rax = e as u64; return; } }
             };
             let path = path.as_str();
             if crate::vfs::VFS.stat(path).is_some() { frame.rax = EEXIST as u64; return; }
@@ -3300,6 +3519,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 thread.cwd = parent.cwd.clone();
                 // A thread is the same program, so it was launched with the same argument.
                 thread.launch_arg = parent.launch_arg.clone();
+                thread.exe_path = parent.exe_path.clone();
                 // B4: a thread SHARES its process's descriptor table (CLONE_FILES; musl always
                 // passes it with CLONE_THREAD). It used to get a copy, so a socket one thread
                 // opened was invisible to the others.
@@ -3403,6 +3623,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // Same for the launch argument: until the child execve's it is still running the
                 // parent's program, and that program's argument is still the one that describes it.
                 child.launch_arg = parent.launch_arg.clone();
+                child.exe_path = parent.exe_path.clone();
                 // ★ The thread pointer (FS base) is part of the user context fork copies, like RSP.
                 // Read from the MSR, not `parent.saved_fs_base`: that field is only written when
                 // the parent is switched OUT, so for the running parent it is stale. Leaving it at
@@ -3520,6 +3741,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 thread.tgid = parent.tgid;
                 thread.parent_pid = parent.parent_pid;
                 thread.mmap_bump = parent.mmap_bump;
+                thread.exe_path = parent.exe_path.clone();
 
                 // Share the descriptor table (B4: shared, not copied — see clone).
                 thread.fd_table = parent.fd_table.clone();
@@ -3680,6 +3902,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // one particular binary, so the read itself is the remaining suspect and this says
             // whether it returns at all.
             crate::postmortem::mark(crate::postmortem::PM_EXEC_PATH_OK);
+            // Computed now, while the cwd it is relative to is still the caller's.
+            let exe_abs = normalize_abs(&unsafe { resolve_path(&path_str) });
             crate::serial_println!("[EXEC] reading \"{}\"", path_str);
             crate::serial::bc(" read>");
             crate::postmortem::mark(crate::postmortem::PM_READ_ENTER);
@@ -3775,6 +3999,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         // program that is about to run, and the previous one's argument is gone
                         // along with its address space.
                         task.launch_arg = launch_arg.clone();
+                        // Absolute, for readlink("/proc/self/exe"). Resolved against the cwd the
+                        // exec ran in, which is the one the path was relative to.
+                        task.exe_path = exe_abs.clone();
 
                         // Override the Syscall Return Frame!
                         frame.rcx = entry_point;    // Jump to the new App's _start
@@ -4139,10 +4366,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rax = 0;
         },
 
-        7 => { // SYS_POLL(fds_ptr, nfds, timeout_ms). timeout < 0 blocks indefinitely.
+        7 | 271 => { // SYS_POLL(fds_ptr, nfds, timeout_ms) / SYS_PPOLL(fds, nfds, *timespec, *sigmask, sigsetsize)
+            // timeout < 0 blocks indefinitely. ppoll is poll with a timespec and a temporary
+            // signal mask (SigmaskGuard, restored on every return below).
             let ptr = arg1 as *mut u8;
             let nfds = arg2 as usize;
-            let timeout = arg3 as i64;
+            let timeout = if id == 7 { arg3 as i64 } else {
+                match timespec_timeout_ms(arg3) { Ok(t) => t, Err(e) => { frame.rax = e as u64; return; } }
+            };
+            let _mask = if id == 271 {
+                match SigmaskGuard::install(arg4, arg5) { Ok(g) => g, Err(e) => { frame.rax = e as u64; return; } }
+            } else { None };
             if nfds > POLL_MAX { frame.rax = EINVAL as u64; return; }
             if nfds > 0 && !is_valid_user_ptr(ptr, nfds * 8) { frame.rax = EFAULT as u64; return; }
 
@@ -4211,10 +4445,20 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             }
         },
 
-        23 => { // SYS_SELECT(nfds, readfds, writefds, exceptfds, timeout)
+        23 | 270 => { // SYS_SELECT(nfds, r, w, e, *timeval) / SYS_PSELECT6(nfds, r, w, e, *timespec, *{sigset*, size})
             let nfds = arg1 as usize;
             let (rp, wp, ep) = (arg2 as *mut u64, arg3 as *mut u64, arg4 as *mut u64);
             let tp = arg5 as *const i64;
+            // pselect6: arg6 points at { const sigset_t *ss; size_t ss_len } (the kernel ABI packs
+            // the two because a syscall has only six arguments). NULL there, or a NULL ss, means
+            // no mask change.
+            let _mask = if id == 270 && arg6 != 0 {
+                let pair = match crate::uaccess::read_user::<[u64; 2]>(arg6) {
+                    Some(p) => p,
+                    None => { frame.rax = EFAULT as u64; return; }
+                };
+                match SigmaskGuard::install(pair[0], pair[1]) { Ok(g) => g, Err(e) => { frame.rax = e as u64; return; } }
+            } else { None };
             if nfds > POLL_MAX { frame.rax = EINVAL as u64; return; }
 
             // Only one 64-bit word is examined: POSIX says bits at or above nfds are not looked at,
@@ -4225,8 +4469,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     frame.rax = EFAULT as u64; return;
                 }
             }
-            // struct timeval { i64 tv_sec; i64 tv_usec }. A NULL pointer means block indefinitely.
-            let timeout: i64 = if tp.is_null() { -1 } else {
+            // struct timeval { i64 tv_sec; i64 tv_usec } (pselect6: a timespec). A NULL pointer
+            // means block indefinitely.
+            let timeout: i64 = if id == 270 {
+                match timespec_timeout_ms(arg5) { Ok(t) => t, Err(e) => { frame.rax = e as u64; return; } }
+            } else if tp.is_null() { -1 } else {
                 if !is_valid_user_ptr(tp as *const u8, 16) { frame.rax = EFAULT as u64; return; }
                 let (s, us) = unsafe { (tp.read_unaligned(), tp.add(1).read_unaligned()) };
                 s.saturating_mul(1000).saturating_add(us / 1000)
@@ -4775,6 +5022,73 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 return;
             }
             frame.rax = 0;
+        },
+
+        204 => { // SYS_SCHED_GETAFFINITY(pid, len, *mask) -> bytes written
+            // ★ musl's sysconf(_SC_NPROCESSORS_ONLN) counts the bits of this mask, and on failure
+            // falls back to ONE. Ladybird's hardware_concurrency() is that sysconf, so without
+            // this every thread pool sized itself for a single core. The mask is every core that
+            // came up; Nyx places tasks itself, so that is where any task may run. The pid is not
+            // looked up: every task has the same answer.
+            let (len, mask) = (arg2 as usize, arg3);
+            if len < 8 || len % 8 != 0 { frame.rax = EINVAL as u64; return; }
+            let active = crate::smp::ACTIVE_CORES.load(Ordering::SeqCst).clamp(1, 64);
+            let bits: u64 = if active >= 64 { u64::MAX } else { (1u64 << active) - 1 };
+            frame.rax = match unsafe { crate::uaccess::copy_to_user(mask, bits.to_ne_bytes().as_ptr(), 8) } {
+                Ok(()) => 8, // Linux returns the size of ITS mask; callers zero the rest themselves
+                Err(()) => EFAULT as u64,
+            };
+        },
+
+        203 => { // SYS_SCHED_SETAFFINITY(pid, len, *mask)
+            // Accepted and not applied: the scheduler places tasks itself (place_task) and has no
+            // per-task pinning. A mask naming no core that exists is still refused, as Linux does.
+            let (len, mask) = (arg2 as usize, arg3);
+            if len < 8 { frame.rax = EINVAL as u64; return; }
+            let m = match crate::uaccess::read_user::<u64>(mask) { Some(m) => m, None => { frame.rax = EFAULT as u64; return; } };
+            let active = crate::smp::ACTIVE_CORES.load(Ordering::SeqCst).clamp(1, 64);
+            let bits: u64 = if active >= 64 { u64::MAX } else { (1u64 << active) - 1 };
+            frame.rax = if m & bits == 0 { EINVAL as u64 } else { 0 };
+        },
+
+        309 => { // SYS_GETCPU(*cpu, *node, *tcache)
+            let cpu = percpu.logical_id as u32;
+            if arg1 != 0 && unsafe { crate::uaccess::copy_to_user(arg1, cpu.to_ne_bytes().as_ptr(), 4) }.is_err() {
+                frame.rax = EFAULT as u64; return;
+            }
+            if arg2 != 0 && unsafe { crate::uaccess::copy_to_user(arg2, 0u32.to_ne_bytes().as_ptr(), 4) }.is_err() {
+                frame.rax = EFAULT as u64; return;
+            }
+            frame.rax = 0;
+        },
+
+        273 => { // SYS_SET_ROBUST_LIST(head, len)
+            // Recorded nowhere: Nyx does not walk a dead thread's robust list, so a robust mutex
+            // held by a thread that dies is NOT marked EOWNERDEAD. Accepted so a runtime that
+            // registers one at thread start (glibc always does; musl only for robust mutexes)
+            // proceeds. The size check is Linux's.
+            frame.rax = if arg2 != 24 { EINVAL as u64 } else { 0 };
+        },
+
+        324 => { // SYS_MEMBARRIER(cmd, flags, cpu_id)
+            // MEMBARRIER_CMD_QUERY answers "which commands work": none. A real barrier needs an
+            // IPI to every core running this process; reporting it supported without that would
+            // be the plausible lie. Callers (liburcu-style code, some allocators) check QUERY
+            // and fall back. Anything else is EINVAL, as for an unsupported command on Linux.
+            frame.rax = if arg1 == 0 && arg2 == 0 { 0 } else { EINVAL as u64 };
+        },
+
+        98 => { // SYS_GETRUSAGE(who, *rusage) — 144 bytes on x86_64
+            // RUSAGE_SELF 0, CHILDREN -1, THREAD 1. All zeros: the tick clock is known to be
+            // uncalibrated (UPTIME_MS runs fast), and a plausible wrong CPU time is worse than an
+            // obvious zero. Present so callers that only want maxrss/faults do not fail.
+            let who = arg1 as i64;
+            if who != 0 && who != -1 && who != 1 { frame.rax = EINVAL as u64; return; }
+            let zero = [0u8; 144];
+            frame.rax = match unsafe { crate::uaccess::copy_to_user(arg2, zero.as_ptr(), 144) } {
+                Ok(()) => 0,
+                Err(()) => EFAULT as u64,
+            };
         },
 
         99 => { // SYS_SYSINFO(*sysinfo) — 112 bytes on x86_64.
@@ -7813,6 +8127,127 @@ fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
         }
         SocketKind::Tcp(_) => { m.lock().local_port = port; 0 }
     }
+}
+
+// ===================== Ladybird prerequisites: the *at family and small file calls =====================
+
+/// A path argument for an *at call, resolved to an absolute path. Err is the errno.
+fn at_path(dirfd: i64, ptr: u64) -> Result<alloc::string::String, i64> {
+    let raw = unsafe { user_cstr_raw(ptr) }.ok_or(EFAULT)?;
+    if raw.is_empty() { return Err(ENOENT); }
+    unsafe { resolve_at(dirfd, &raw) }.map(|p| normalize_abs(&p)).ok_or(EBADF)
+}
+
+/// Whether `fd` is open in the calling task.
+fn fd_is_open(fd: u64) -> bool {
+    if fd as usize >= FD_MAX { return false; }
+    let percpu = crate::percpu::current();
+    let idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    idx < percpu.scheduler.tasks.len() && fd_snapshot(&percpu.scheduler.tasks[idx], fd as usize).is_some()
+}
+
+/// mkdir(2) on an absolute path (shared by mkdir and mkdirat).
+fn do_mkdir(path: &str) -> i64 {
+    if crate::vfs::VFS.stat(path).is_some() { return EEXIST; }
+    if crate::vfs::VFS.create_dir(path) { 0 } else { EACCES }
+}
+
+/// rename(2) on absolute paths. `noreplace` is renameat2's RENAME_NOREPLACE.
+fn do_rename(from: &str, to: &str, noreplace: bool) -> i64 {
+    if crate::vfs::VFS.stat(from).is_none() { return ENOENT; }
+    // Checked, then renamed: not atomic against another process creating `to` in between, which
+    // a single-user system with no concurrent writers to the same name does not meet in practice.
+    if noreplace && crate::vfs::VFS.stat(to).is_some() { return EEXIST; }
+    if crate::vfs::VFS.rename(from, to) { 0 } else { EACCES }
+}
+
+/// struct statfs (120 bytes on x86_64) for the filesystem holding `path`. ext4 (the NVMe) reports
+/// its real capacity; a filesystem that cannot report one (the initrd) gets zero blocks, which
+/// reads as "full" rather than inventing free space.
+fn write_statfs(path: Option<&str>, out: u64) -> i64 {
+    const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+    let mut b = [0u8; 120];
+    let mut put = |off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+    match path.and_then(|p| crate::vfs::VFS.statfs(p)) {
+        Some(st) => {
+            let bs = (st.block_size as u64).max(1);
+            put(0, EXT4_SUPER_MAGIC);
+            put(8, bs);                       // f_bsize
+            put(16, st.total_bytes / bs);     // f_blocks
+            put(24, st.free_bytes / bs);      // f_bfree
+            put(32, st.free_bytes / bs);      // f_bavail (no root reserve modelled)
+            put(80, bs);                      // f_frsize
+        }
+        None => { put(8, 4096); put(80, 4096); }
+    }
+    put(64, 255); // f_namelen
+    // f_files/f_ffree/f_fsid/f_flags stay 0: not tracked.
+    match unsafe { crate::uaccess::copy_to_user(out, b.as_ptr(), 120) } { Ok(()) => 0, Err(()) => EFAULT }
+}
+
+/// sendfile(2): copy up to `count` bytes from `in_fd` (a file or memfd) to `out_fd` (anything
+/// write() accepts), through a kernel buffer. With `off_ptr`, reads start at *off_ptr, which is
+/// advanced and the fd's own offset left alone; without, the fd's offset is used and advanced.
+/// Either way only by what was WRITTEN, so a short write (a full socket) loses nothing.
+fn sys_sendfile(out_fd: usize, in_fd: usize, off_ptr: u64, count: usize) -> i64 {
+    if in_fd >= FD_MAX || out_fd >= FD_MAX { return EBADF; }
+    let percpu = crate::percpu::current();
+    let idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    if idx >= percpu.scheduler.tasks.len() { return EBADF; }
+    let src = match fd_snapshot(&percpu.scheduler.tasks[idx], in_fd) {
+        Some(f @ FileDescriptor::File(_)) | Some(f @ FileDescriptor::MemFd(_)) => f,
+        Some(_) => return EINVAL, // Linux: in_fd must be mmap-able, so not a pipe or socket
+        None => return EBADF,
+    };
+    let mut pos: u64 = if off_ptr != 0 {
+        match crate::uaccess::read_user::<i64>(off_ptr) {
+            Some(o) if o >= 0 => o as u64,
+            Some(_) => return EINVAL,
+            None => return EFAULT,
+        }
+    } else {
+        match &src {
+            FileDescriptor::File(f) => *f.offset.lock() as u64,
+            FileDescriptor::MemFd(m) => m.inner.lock().offset,
+            _ => 0,
+        }
+    };
+    const CHUNK: usize = 64 * 1024;
+    let mut kbuf = alloc::vec![0u8; CHUNK.min(count.max(1))];
+    let mut total: usize = 0;
+    let mut err: i64 = 0;
+    while total < count {
+        let want = (count - total).min(kbuf.len());
+        let got = match &src {
+            FileDescriptor::File(f) => f.read_at(pos as usize, &mut kbuf[..want]),
+            FileDescriptor::MemFd(m) => {
+                let d = m.inner.lock().read_at(pos, want);
+                kbuf[..d.len()].copy_from_slice(&d);
+                d.len()
+            }
+            _ => 0,
+        };
+        if got == 0 { break; } // end of file
+        let wrote = sys_write_kernel(out_fd, kbuf.as_ptr(), got);
+        if wrote < 0 { err = wrote as i64; break; }
+        let wrote = wrote as usize;
+        total += wrote;
+        pos += wrote as u64;
+        if wrote < got { break; } // the destination is full; the rest stays unread
+    }
+    // The offset moves by what was sent, even when an error stopped a later chunk.
+    if off_ptr != 0 {
+        if unsafe { crate::uaccess::copy_to_user(off_ptr, (pos as i64).to_ne_bytes().as_ptr(), 8) }.is_err() {
+            return EFAULT;
+        }
+    } else {
+        match &src {
+            FileDescriptor::File(f) => *f.offset.lock() = pos as usize,
+            FileDescriptor::MemFd(m) => m.inner.lock().offset = pos,
+            _ => {}
+        }
+    }
+    if total == 0 && err != 0 { err } else { total as i64 }
 }
 
 /// Abort and free a socket in whichever stack owns it.

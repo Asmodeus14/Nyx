@@ -147,6 +147,7 @@ extern "C" {
     fn nyx_fs_remove_dir(path: *const u8) -> i32;
     fn nyx_fs_rename(path: *const u8, new_path: *const u8) -> i32;
     fn nyx_fs_symlink(target: *const u8, path: *const u8) -> i32;
+    fn nyx_fs_readlink(path: *const u8, buf: *mut u8, bufsize: usize, out_len: *mut usize) -> i32;
     
     // The directory lister
     fn nyx_fs_list_dir(
@@ -317,6 +318,21 @@ impl crate::vfs::FileSystem for NvmeLwExt4Fs {
         c_target.push(0);
         let c_path = to_c_path(path);
         if unsafe { nyx_fs_symlink(c_target.as_ptr(), c_path.as_ptr()) == 1 } { Ok(()) } else { Err(FsError::IoError) }
+    }
+
+    fn readlink(&self, path: &str) -> Result<String, FsError> {
+        // Only a symlink has a target; anything else is EINVAL in readlink(2), which the caller
+        // derives from stat, so here a non-link is simply "not found as a link".
+        let c_path = to_c_path(path);
+        let mut buf = alloc::vec![0u8; 4096];
+        let mut n = 0usize;
+        if unsafe { nyx_fs_readlink(c_path.as_ptr(), buf.as_mut_ptr(), buf.len(), &mut n) } != 1 {
+            return Err(FsError::NotFound);
+        }
+        buf.truncate(n.min(4096));
+        // Stored verbatim by symlink(): a target in the driver's own /mnt/... namespace was never
+        // rewritten, so it is returned exactly as written.
+        String::from_utf8(buf).map_err(|_| FsError::IoError)
     }
 
     fn list_dir(&self, path: &str) -> Result<Vec<String>, FsError> {

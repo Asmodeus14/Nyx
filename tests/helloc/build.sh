@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe"
+      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -161,6 +161,8 @@ build_musl threadgrp threadgrp.c "-Wl,-Ttext-segment=$NYX_BASE"
 build_musl fdshare   fdshare.c   "-Wl,-Ttext-segment=$NYX_BASE"
 # Task 8: UDP that blocks, times out, binds, sendto/recvfrom. Linux-verified first.
 build_musl udpprobe  udpprobe.c  "-Wl,-Ttext-segment=$NYX_BASE"
+# Task 7: madvise, readlink, affinity, ppoll/pselect, the *at family, sendfile. Linux-verified first.
+build_musl sysprobe  sysprobe.c  "-Wl,-Ttext-segment=$NYX_BASE"
 build_bare bare     "-Wl,-Ttext-segment=$NYX_BASE"
 build_cpp    cpptest cpptest.cpp "-Wl,-Ttext-segment=$NYX_BASE"
 build_libcxx cxxtest cxxtest.cpp "-Wl,-Ttext-segment=$NYX_BASE"
