@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe" "$OUT/nyxtc" "$OUT/rustffi"
+      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe" "$OUT/nyxtc" "$OUT/rustffi" "$OUT/deps1"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -176,6 +176,10 @@ if [ -x "$HOME/nyx-toolchain/bin/nyx-clang++" ]; then
   "$HOME/nyx-toolchain/bin/nyx-clang++" -std=c++23 -O2 "$ROOT/ports/ladybird/toolchain/test/hello.cpp" -o "$OUT/nyxtc"
   # L3: a Rust (x86_64-unknown-linux-musl) staticlib linked into C++ the way Ladybird links its crates.
   bash "$ROOT/ports/ladybird/toolchain/test/rustffi/build.sh" "$OUT/rustffi"     || echo "[helloc] rustffi build FAILED (not shipped)" >&2
+  # L5: the simple vcpkg dependencies doing real work (only once vcpkg has built them).
+  if [ -f "$HOME/vcpkg/installed/x64-nyx-musl-static/lib/libmimalloc.a" ]; then
+    bash "$ROOT/ports/ladybird/toolchain/test/deps1.sh" "$OUT/deps1" || echo "[helloc] deps1 build FAILED" >&2
+  fi
 else
   echo "[helloc] SKIP nyxtc -- run ports/ladybird/toolchain/setup-sysroot.sh" >&2
 fi

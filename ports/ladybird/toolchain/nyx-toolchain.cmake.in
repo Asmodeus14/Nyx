@@ -15,6 +15,13 @@ set(CMAKE_OBJCOPY "@TC@/bin/nyx-objcopy" CACHE FILEPATH "")
 
 set(CMAKE_SYSROOT "@SYSROOT@")
 set(CMAKE_FIND_ROOT_PATH "@SYSROOT@")
+# Libraries vcpkg has already built for this triplet are target libraries too. The search is
+# confined to roots (mode ONLY, below) so the host's glibc libraries can never be found, which
+# means vcpkg's install dir has to be a root as well — otherwise every port that depends on
+# another (libpng -> zlib) fails with "Could NOT find ZLIB".
+if(DEFINED _VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
+    list(APPEND CMAKE_FIND_ROOT_PATH "${_VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}")
+endif()
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
