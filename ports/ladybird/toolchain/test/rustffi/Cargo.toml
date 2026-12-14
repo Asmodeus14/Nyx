@@ -1,0 +1,14 @@
+[package]
+name = "rustffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+# Ladybird builds its crates with unwinding (the default); keep it so the test covers the unwinder.
+panic = "unwind"
+
+# Standalone: not part of the Nyx kernel/apps workspace (it targets x86_64-unknown-linux-musl).
+[workspace]
