@@ -67,6 +67,8 @@ const EPIPE: i64 = -32;
 const EAFNOSUPPORT: i64 = -97;
 const ESOCKTNOSUPPORT: i64 = -94;
 const ENOTSOCK: i64 = -88;
+const EDESTADDRREQ: i64 = -89;
+const EADDRINUSE: i64 = -98;
 const EMSGSIZE: i64 = -90;
 const ENOPROTOOPT: i64 = -92;
 const EOPNOTSUPP: i64 = -95;
@@ -3242,8 +3244,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
         41 => frame.rax = sys_socket(arg1, arg2, arg3) as u64,
         42 => frame.rax = sys_connect(arg1 as usize, arg2 as *const u8, arg3 as usize, arg4) as u64,
-        44 => frame.rax = sys_write_internal(arg1 as usize, arg2 as *const u8, arg3 as usize) as u64, 
-        45 => frame.rax = sys_read_internal(arg1 as usize, arg2 as *mut u8, arg3 as usize) as u64,
+        44 => frame.rax = sys_sendto(arg1 as usize, arg2, arg3 as usize, arg4, arg5, arg6) as u64, // SYS_SENDTO
+        45 => frame.rax = sys_recvfrom(arg1 as usize, arg2, arg3 as usize, arg4, arg5, arg6) as u64, // SYS_RECVFROM
+        49 => frame.rax = sys_bind(arg1 as usize, arg2, arg3 as usize) as u64, // SYS_BIND
 
         56 => { // SYS_CLONE(flags, child_stack, ptid, ctid, tls)
             // What musl's pthread_create issues. Nyx already HAS threads (syscall 58) and already
@@ -7388,19 +7391,13 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
 
                 match kind {
                     SocketKind::Udp(handle) => {
-                        let got = crate::drivers::net::with_sockets(stack, gen, |sockets| {
-                            let socket = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
-                            match socket.recv() {
-                                Ok((data, _meta)) => {
-                                    let copy_len = core::cmp::min(data.len(), len);
-                                    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buf_ptr, copy_len); }
-                                    Some(copy_len as isize)
-                                }
-                                Err(_) => None,
-                            }
-                        });
-                        if let Some(Some(n)) = got { return n; }
-                        return EAGAIN as isize;
+                        // Blocks like TCP now (it used to return EAGAIN at once whenever nothing
+                        // was queued, whatever the socket's mode or SO_RCVTIMEO said).
+                        let kbuf = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
+                        return match udp_recv_wait(stack, gen, handle, is_non_blocking, timeout_ms, kbuf) {
+                            Ok((n, _from)) => n as isize,
+                            Err(e) => e,
+                        };
                     },
                     SocketKind::Tcp(handle) => {
                         let start_ms = crate::time::UPTIME_MS.load(Ordering::Relaxed);
@@ -7557,7 +7554,8 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
 
                 match kind {
                     SocketKind::Udp(handle) => {
-                        let endpoint = match remote { Some(e) => e, None => return EAGAIN as isize };
+                        // No connect() and no sendto() address: there is nowhere to send it.
+                        let endpoint = match remote { Some(e) => e, None => return EDESTADDRREQ as isize };
                         let sent = crate::drivers::net::with_sockets(stack, gen, |sockets| {
                             let socket = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
                             socket.send_slice(buf_slice, endpoint).is_ok()
@@ -7638,6 +7636,184 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
 const EINPROGRESS: i64 = -115;
 const ECONNREFUSED: i64 = -111;
 const ETIMEDOUT: i64 = -110;
+
+/// Receive one UDP datagram into `kbuf` (a KERNEL buffer), waiting the way a blocking socket
+/// should. Returns the bytes copied (a datagram longer than `kbuf` is truncated, the rest is
+/// discarded, as POSIX specifies) and the sender.
+///
+/// Exits: data; EAGAIN at once if non-blocking; EAGAIN when `timeout_ms` (SO_RCVTIMEO) passes,
+/// which is what POSIX gives a datagram socket (the TCP loop's ETIMEDOUT is its own older
+/// convention); EINTR for a signal that would interrupt (SIGKILL included); EBADF if the link and
+/// its whole socket set went away.
+fn udp_recv_wait(
+    stack: crate::drivers::net::NetStack, gen: u64, handle: smoltcp::iface::SocketHandle,
+    non_blocking: bool, timeout_ms: u64, kbuf: &mut [u8],
+) -> Result<(usize, smoltcp::wire::IpEndpoint), isize> {
+    let start_ms = crate::time::UPTIME_MS.load(Ordering::Relaxed);
+    loop {
+        crate::drivers::net::poll_stack(stack);
+        let got = crate::drivers::net::with_sockets(stack, gen, |sockets| {
+            let socket = sockets.get_mut::<smoltcp::socket::udp::Socket>(handle);
+            match socket.recv() {
+                Ok((data, from)) => {
+                    let n = core::cmp::min(data.len(), kbuf.len());
+                    kbuf[..n].copy_from_slice(&data[..n]);
+                    Some((n, from))
+                }
+                Err(_) => None,
+            }
+        });
+        match got {
+            Some(Some(r)) => return Ok(r),
+            Some(None) => {}                      // nothing queued yet
+            None => return Err(EBADF as isize),   // the stack is gone
+        }
+        if non_blocking { return Err(EAGAIN as isize); }
+        if timeout_ms != 0 {
+            let now = crate::time::UPTIME_MS.load(Ordering::Relaxed);
+            if now.saturating_sub(start_ms) >= timeout_ms { return Err(EAGAIN as isize); }
+        }
+        if unsafe { signal_would_interrupt() } { return Err(EINTR as isize); }
+        unsafe {
+            x86_64::instructions::interrupts::enable();
+            core::arch::asm!("int 0x41");
+            x86_64::instructions::interrupts::disable();
+        }
+    }
+}
+
+/// The UDP socket behind `fd`, if it is one: (snapshot, stack, gen, handle, non_blocking, timeout_ms).
+///
+/// ★ The caller must KEEP the returned snapshot alive for as long as it uses the handle. It is
+/// the reference that stops a close() in another thread from freeing the socket mid-call: with
+/// it dropped early, close() saw itself as the last holder, freed the handle, and the waiting
+/// thread's next poll panicked inside smoltcp (`get_mut` on a removed handle). Found by fdshare.
+fn udp_of(fd: usize) -> Option<(FileDescriptor, crate::drivers::net::NetStack, u64, smoltcp::iface::SocketHandle, bool, u64)> {
+    if KERNEL_CR3.load(Ordering::Relaxed) == 0 || GsBase::read().as_u64() == 0 { return None; }
+    let percpu = crate::percpu::current();
+    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    if curr_idx >= percpu.scheduler.tasks.len() { return None; }
+    let snap = fd_snapshot(&percpu.scheduler.tasks[curr_idx], fd)?;
+    let found = match &snap {
+        FileDescriptor::Socket(m) => {
+            let k = m.lock();
+            match k.kind {
+                SocketKind::Udp(h) => Some((k.stack, k.gen, h, k.non_blocking, k.timeout_ms)),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    found.map(|(st, g, h, nb, t)| (snap, st, g, h, nb, t))
+}
+
+const MSG_DONTWAIT: u64 = 0x40;
+
+/// Read a user `sockaddr_in` (AF_INET only). Err is the errno to return.
+fn read_sockaddr_in(addr: u64, len: usize) -> Result<smoltcp::wire::IpEndpoint, i64> {
+    if len < 16 { return Err(EINVAL); }
+    let raw = crate::uaccess::read_user::<[u8; 16]>(addr).ok_or(EFAULT)?;
+    if u16::from_ne_bytes([raw[0], raw[1]]) != 2 { return Err(EAFNOSUPPORT); }
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    let ip = smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::new(raw[4], raw[5], raw[6], raw[7]));
+    Ok(smoltcp::wire::IpEndpoint::new(ip, port))
+}
+
+/// recvfrom(2). UDP sockets get the datagram path, which also reports the sender; everything else
+/// is plain read(), exactly as before (a stream socket's peer address is what getpeername is for).
+fn sys_recvfrom(fd: usize, buf: u64, len: usize, flags: u64, addr: u64, addrlen: u64) -> isize {
+    // `_keep` holds the socket alive across the wait (see udp_of).
+    let (_keep, stack, gen, handle, nb, timeout_ms) = match udp_of(fd) {
+        Some(u) => u,
+        None => return sys_read_internal(fd, buf as *mut u8, len),
+    };
+    if len > 0 && !crate::uaccess::check(buf, len, true) { return EFAULT as isize; }
+    let mut kbuf: alloc::vec::Vec<u8> = alloc::vec![0u8; len.min(UACCESS_BOUNCE_MAX)];
+    let (n, from) = match udp_recv_wait(stack, gen, handle, nb || flags & MSG_DONTWAIT != 0, timeout_ms, &mut kbuf) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if n > 0 && unsafe { crate::uaccess::copy_to_user(buf, kbuf.as_ptr(), n) }.is_err() {
+        return EFAULT as isize;
+    }
+    if addr != 0 && addrlen != 0 {
+        // sockaddr_in, truncated to the caller's room; the full length is reported, as POSIX says.
+        let room = match crate::uaccess::read_user::<u32>(addrlen) { Some(r) => r as usize, None => return EFAULT as isize };
+        let mut sa = [0u8; 16];
+        sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
+        sa[2..4].copy_from_slice(&from.port.to_be_bytes());
+        if let smoltcp::wire::IpAddress::Ipv4(v4) = from.addr { sa[4..8].copy_from_slice(v4.as_bytes()); }
+        let k = room.min(16);
+        if k > 0 && unsafe { crate::uaccess::copy_to_user(addr, sa.as_ptr(), k) }.is_err() { return EFAULT as isize; }
+        if unsafe { crate::uaccess::copy_to_user(addrlen, (16u32).to_ne_bytes().as_ptr(), 4) }.is_err() {
+            return EFAULT as isize;
+        }
+    }
+    n as isize
+}
+
+/// sendto(2). A UDP socket given a destination sends there, connected or not (that is how a DNS
+/// client talks to a resolver); without one it falls back to the connected peer, which is
+/// write(). Everything else is plain write().
+fn sys_sendto(fd: usize, buf: u64, len: usize, _flags: u64, addr: u64, addrlen: u64) -> isize {
+    let (_keep, stack, gen, handle, _nb, _t) = match udp_of(fd) {
+        Some(u) if addr != 0 => u,
+        _ => return sys_write_internal(fd, buf as *const u8, len),
+    };
+    let dest = match read_sockaddr_in(addr, addrlen as usize) { Ok(e) => e, Err(e) => return e as isize };
+    let data = match crate::uaccess::user_bytes(buf, len) { Some(d) => d, None => return EFAULT as isize };
+    let sent = crate::drivers::net::with_sockets(stack, gen, |sockets| {
+        sockets.get_mut::<smoltcp::socket::udp::Socket>(handle).send_slice(&data, dest).is_ok()
+    });
+    match sent {
+        Some(true) => {
+            crate::drivers::net::poll_stack(stack); // put it on the wire now, not on the next poll
+            len as isize
+        }
+        Some(false) => EAGAIN as isize,   // TX buffer full
+        None => EBADF as isize,           // the stack is gone
+    }
+}
+
+/// bind(2). A UDP socket is re-bound to the requested port (port 0 keeps its ephemeral one) and,
+/// for a non-zero address, that address. A TCP socket records the port its connect() will use;
+/// there is no listen/accept yet, so that is all a TCP bind can mean here.
+///
+/// Known limit: a port another process already holds is not detected (smoltcp would deliver to
+/// whichever socket it finds first); Linux would say EADDRINUSE.
+fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
+    let ep = match read_sockaddr_in(addr, addrlen) { Ok(e) => e, Err(e) => return e };
+    if KERNEL_CR3.load(Ordering::Relaxed) == 0 || GsBase::read().as_u64() == 0 { return EBADF; }
+    let percpu = crate::percpu::current();
+    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    if curr_idx >= percpu.scheduler.tasks.len() { return EBADF; }
+    let m = match fd_snapshot(&percpu.scheduler.tasks[curr_idx], fd) {
+        Some(FileDescriptor::Socket(m)) => m,
+        Some(_) => return ENOTSOCK,
+        None => return EBADF,
+    };
+    // Identity copied out, mutex released, THEN the socket set: never hold a KernelSocket's mutex
+    // across with_sockets.
+    let (kind, stack, gen, cur_port) = { let k = m.lock(); (k.kind.clone(), k.stack, k.gen, k.local_port) };
+    let port = if ep.port == 0 { cur_port } else { ep.port };
+    match kind {
+        SocketKind::Udp(h) => {
+            let any = ep.addr == smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED);
+            let listen = smoltcp::wire::IpListenEndpoint { addr: if any { None } else { Some(ep.addr) }, port };
+            let ok = crate::drivers::net::with_sockets(stack, gen, |sockets| {
+                let so = sockets.get_mut::<smoltcp::socket::udp::Socket>(h);
+                so.close(); // unbind from the ephemeral port first: smoltcp refuses a second bind
+                so.bind(listen).is_ok()
+            });
+            match ok {
+                Some(true) => { m.lock().local_port = port; 0 }
+                Some(false) => EADDRINUSE,
+                None => EBADF,
+            }
+        }
+        SocketKind::Tcp(_) => { m.lock().local_port = port; 0 }
+    }
+}
 
 /// Abort and free a socket in whichever stack owns it.
 ///

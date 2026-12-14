@@ -61,7 +61,7 @@ syscall. There is **no timer-driven poll and no NIC interrupt driving the stack*
 | ICMP | ✅ | `socket-icmp` compiled in; no userspace ping command |
 | DHCPv4 | ⚠️ | two clients, see §5 |
 | Routing | ✅ | default route from DHCP, both stacks |
-| UDP | ⚠️ | connect-then-write only; no `sendto`/`recvfrom` |
+| UDP | ✅ | `bind`, `sendto`/`recvfrom`, blocking recv honouring `SO_RCVTIMEO`/`MSG_DONTWAIT`/`SOCK_NONBLOCK`, `EDESTADDRREQ` unaddressed (task 8, `tests/helloc/udpprobe.c`). No loopback; `bind` does not detect a port held by another socket |
 | TCP | ✅ | smoltcp; client only |
 | DNS | ⚠️ | A records only, see §6 |
 | TLS 1.3 + 1.2 | ✅ | full verification, no bypass — see §4 |
