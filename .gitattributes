@@ -13,3 +13,5 @@
 
 # Same reasoning for anything else executed rather than compiled.
 *.py text eol=lf
+# Everything under ports/ is consumed by WSL tools (clang config files, CMake, vcpkg triplets).
+ports/** text eol=lf
