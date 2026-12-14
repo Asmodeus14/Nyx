@@ -1,0 +1,15 @@
+# clang config for Nyx userspace: static x86_64 Linux/musl, libc++ + compiler-rt + libunwind.
+# Generated into ~/nyx-toolchain/bin/nyx.cfg by setup-sysroot.sh.
+--target=x86_64-linux-musl
+--sysroot=@SYSROOT@
+-stdlib=libc++
+-rtlib=compiler-rt
+-unwindlib=libunwind
+-fuse-ld=lld
+# Nyx has no dynamic loader: every program is a static executable.
+-static
+# Nyx maps the kernel image into every address space at 0x200000..~0x15d5000, so the default
+# 0x400000 base lands inside the kernel (see tests/helloc/build.sh). Nyx's apps live here.
+-Wl,--image-base=0x40000000
+# Unwind tables must be findable from a static binary (_Unwind_Find_FDE walks PT_GNU_EH_FRAME).
+-Wl,--eh-frame-hdr

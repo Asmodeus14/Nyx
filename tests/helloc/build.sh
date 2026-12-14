@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe"
+      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe" "$OUT/nyxtc"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -169,6 +169,14 @@ build_libcxx cxxtest cxxtest.cpp "-Wl,-Ttext-segment=$NYX_BASE"
 # Gate 3: poll + signals + timers + threads + file I/O TOGETHER, which is the combination an event
 # loop depends on and which every earlier probe tests one at a time.
 build_libcxx eventloop eventloop.cpp "-Wl,-Ttext-segment=$NYX_BASE"
+# L2: the Ladybird cross toolchain (ports/ladybird/toolchain) -- clang 21 through a real musl sysroot
+# with libc++/compiler-rt/libunwind and lld. Skipped (and reported MISSING by `probes`) until
+# setup-sysroot.sh has been run.
+if [ -x "$HOME/nyx-toolchain/bin/nyx-clang++" ]; then
+  "$HOME/nyx-toolchain/bin/nyx-clang++" -std=c++23 -O2 "$ROOT/ports/ladybird/toolchain/test/hello.cpp" -o "$OUT/nyxtc"
+else
+  echo "[helloc] SKIP nyxtc -- run ports/ladybird/toolchain/setup-sysroot.sh" >&2
+fi
 
 # Print the entry point and every LOAD for each. This is a build-time check on purpose: a
 # -Ttext-segment that silently did nothing would make the whole experiment a null result, and

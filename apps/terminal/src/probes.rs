@@ -25,7 +25,7 @@ pub const DIR: &str = "/mnt/nvme/apps/HelloC.nyx/";
 /// broken basic primitive is reported before the probes built on top of it.
 pub const ALL: &[&str] = &[
     "smoke", "sysprobe", "threadgrp", "fdshare", "fdpass", "shmprobe", "ladyprep", "execprobe",
-    "eventloop", "udpprobe",
+    "eventloop", "udpprobe", "nyxtc",
 ];
 
 /// The full output of the last run.
