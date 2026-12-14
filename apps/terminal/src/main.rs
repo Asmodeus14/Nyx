@@ -36,6 +36,8 @@ core::arch::global_asm!(
     "jmp 1b",
 );
 
+mod probes;
+
 use nyx_api::*;
 use nyx_gui::app::NyxApp;
 use nyx_gui::canvas::Canvas;
@@ -704,6 +706,9 @@ struct TerminalApp {
     loading: Option<Loading>,
     /// A cloud quantum job in flight. Same reason `Loading` exists — see [`RemoteJob`].
     quantum_job: Option<RemoteJob>,
+    /// A `probes` run in flight — the musl test binaries, run one at a time with their output
+    /// piped back here. Pumped from `update` like a page load. See `probes.rs`.
+    probe_run: Option<probes::ProbeRun>,
     /// An open list picker. While this is `Some`, keys go to it instead of the prompt.
     picker: Option<Picker>,
     /// A line drawn under the scrollback and above the prompt while something is happening.
@@ -765,6 +770,7 @@ impl TerminalApp {
             browser: Browser::default(),
             loading: None,
             quantum_job: None,
+            probe_run: None,
             picker: None,
             status_line: None,
             cmd_history: Vec::new(),
@@ -3099,6 +3105,26 @@ impl TerminalApp {
     /// This is the whole reason the window stays alive during a fetch: `Fetch::poll` blocks for at
     /// most a socket timeout and reports a timeout as "nothing yet", so the cost of staying
     /// responsive is bounded by a constant rather than by how slow the server is.
+    /// One frame of a `probes` run. One step per frame is plenty: each probe takes seconds.
+    fn pump_probes(&mut self) -> bool {
+        let Some(run) = self.probe_run.as_mut() else { return false };
+        let mut out = String::new();
+        let done = run.pump(&mut out);
+        let status = run.status();
+        if !out.is_empty() {
+            self.output_history.push_str(&out);
+        }
+        if done {
+            self.probe_run = None;
+            if self.loading.is_none() {
+                self.status_line = None;
+            }
+        } else if self.loading.is_none() {
+            self.status_line = Some(status);
+        }
+        true
+    }
+
     fn pump_load(&mut self) -> bool {
         let Some(load) = self.loading.as_mut() else { return false };
 
@@ -3703,6 +3729,7 @@ impl NyxApp for TerminalApp {
         // Same hook, same reason: a cloud quantum job can queue for minutes behind paying work, and
         // watching it from `on_key` froze the window for the whole job. See `RemoteJob`.
         redraw |= self.pump_quantum();
+        redraw |= self.pump_probes();
 
         self.blink_timer += 1;
         if self.blink_timer > 30 {
@@ -3850,6 +3877,9 @@ impl NyxApp for TerminalApp {
                 self.output_history.push_str("  date offset <s>   - apply a clock offset directly, no network (bisects time sync)\n");
                 self.output_history.push_str("  fetch <url>       - raw GET: status, size, first 1 KB unrendered. BLOCKS (`get` does not)\n");
                 self.output_history.push_str("  exec <path>       - fork+execve any binary (a bad one kills this window, not the desktop)\n");
+                self.output_history.push_str("  probes            - run every musl test probe here: PASS/FAIL per probe + every FAIL line\n");
+                self.output_history.push_str("  probes <name..>   - run just these, printing ALL their output (`probes list` names them)\n");
+                self.output_history.push_str("  probes stop       - abandon a run. Full output of the last run: /mnt/nvme/probes.log\n");
                 self.output_history.push_str("Hardware probes:\n");
                 self.output_history.push_str("  panel             - what ACPI says about the backlight: _BCL levels and _BQC current (READ ONLY)\n");
                 self.output_history.push_str("  panel set <5-100> - drive the panel via _BCM. On this laptop that ends in a firmware SMI\n");
@@ -3956,6 +3986,27 @@ impl NyxApp for TerminalApp {
                 self.do_find(arg);
             } else if cmd == "next" || cmd == "n" {
                 self.do_find("");
+            } else if cmd == "probes" || cmd.starts_with("probes ") {
+                let arg = cmd["probes".len()..].trim();
+                if arg == "stop" {
+                    match self.probe_run.take() {
+                        Some(mut run) => {
+                            let s = run.stop();
+                            self.output_history.push_str(&s);
+                            if self.loading.is_none() { self.status_line = None; }
+                        }
+                        None => self.output_history.push_str("probes: nothing is running\n"),
+                    }
+                } else if arg == "list" {
+                    self.output_history.push_str(&format!("probes: {}\n", probes::ALL.join(" ")));
+                } else if self.probe_run.is_some() {
+                    self.output_history.push_str("probes: a run is already in progress (`probes stop` to abandon it)\n");
+                } else {
+                    let names: Vec<String> = arg.split_whitespace().map(|s| s.to_string()).collect();
+                    let run = probes::ProbeRun::new(names);
+                    self.output_history.push_str(&run.banner());
+                    self.probe_run = Some(run);
+                }
             } else if let Some(arg) = cmd.strip_prefix("exec ") {
                 // Launch an ARBITRARY binary. The start menu lives in the compositor, and the
                 // compositor IS the desktop — so a launch that kills its caller costs a power
