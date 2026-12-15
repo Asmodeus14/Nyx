@@ -1,5 +1,6 @@
 pub mod iwlwifi;
 pub mod rtl8168;
+pub mod e1000;
 
 use spin::Mutex;
 use smoltcp::iface::{Interface, SocketSet, SocketHandle};
@@ -18,7 +19,57 @@ use alloc::vec::Vec;
 /// unclamped pass-through a whole-machine panic on an entirely ordinary network.
 pub const DNS_SERVERS_MAX: usize = 3;
 
-pub static NET_DRIVER: Mutex<Option<crate::drivers::net::rtl8168::Rtl8168Driver>> = Mutex::new(None);
+pub static NET_DRIVER: Mutex<Option<WiredDriver>> = Mutex::new(None);
+/// The wired DHCP lease's first DNS server (0.0.0.0 = none yet). Written by poll_network_locked
+/// (interrupts masked) and read by the /etc/resolv.conf synthesiser (syscall, interrupts off).
+pub static WIRED_DNS: Mutex<[u8; 4]> = Mutex::new([0; 4]);
+
+/// The wired NIC behind the wired smoltcp stack: the Realtek on real hardware, or the Intel e1000
+/// QEMU emulates (so a VM has a network to test against — see e1000.rs).
+pub enum WiredDriver {
+    Rtl(crate::drivers::net::rtl8168::Rtl8168Driver),
+    E1000(crate::drivers::net::e1000::E1000Driver),
+}
+
+impl WiredDriver {
+    pub fn ack_interrupt(&mut self) {
+        match self { WiredDriver::Rtl(d) => d.ack_interrupt(), WiredDriver::E1000(d) => d.ack_interrupt() }
+    }
+}
+
+pub enum WiredRx { Rtl(rtl8168::RtkRxToken), E1000(e1000::E1000RxToken) }
+pub enum WiredTx<'a> { Rtl(rtl8168::RtkTxToken<'a>), E1000(e1000::E1000TxToken<'a>) }
+
+impl smoltcp::phy::RxToken for WiredRx {
+    fn consume<R, F>(self, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        match self { WiredRx::Rtl(t) => t.consume(f), WiredRx::E1000(t) => t.consume(f) }
+    }
+}
+impl<'a> smoltcp::phy::TxToken for WiredTx<'a> {
+    fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
+        match self { WiredTx::Rtl(t) => t.consume(len, f), WiredTx::E1000(t) => t.consume(len, f) }
+    }
+}
+
+impl smoltcp::phy::Device for WiredDriver {
+    type RxToken<'a> = WiredRx where Self: 'a;
+    type TxToken<'a> = WiredTx<'a> where Self: 'a;
+    fn receive<'a>(&'a mut self, t: smoltcp::time::Instant) -> Option<(Self::RxToken<'a>, Self::TxToken<'a>)> {
+        match self {
+            WiredDriver::Rtl(d) => d.receive(t).map(|(r, x)| (WiredRx::Rtl(r), WiredTx::Rtl(x))),
+            WiredDriver::E1000(d) => d.receive(t).map(|(r, x)| (WiredRx::E1000(r), WiredTx::E1000(x))),
+        }
+    }
+    fn transmit<'a>(&'a mut self, t: smoltcp::time::Instant) -> Option<Self::TxToken<'a>> {
+        match self {
+            WiredDriver::Rtl(d) => d.transmit(t).map(WiredTx::Rtl),
+            WiredDriver::E1000(d) => d.transmit(t).map(WiredTx::E1000),
+        }
+    }
+    fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
+        match self { WiredDriver::Rtl(d) => d.capabilities(), WiredDriver::E1000(d) => d.capabilities() }
+    }
+}
 // WiFi (Intel Wireless-AC 9462 CNVi) — a second smoltcp Device, on its own interface so a fault
 // here can never disturb the wired stack.
 pub static WIFI_DRIVER: Mutex<Option<crate::drivers::net::iwlwifi::IntelWifiDriver>> = Mutex::new(None);
@@ -961,6 +1012,10 @@ fn poll_network_locked() {
                 iface.routes_mut().add_default_ipv4_route(r).unwrap();
             }
 
+            // For the synthetic /etc/resolv.conf (interrupts.rs): the wired lease's DNS server.
+            if let Some(smoltcp::wire::IpAddress::Ipv4(a)) = dns_servers.first() {
+                *WIRED_DNS.lock() = a.0;
+            }
             if !dns_servers.is_empty() {
                 // Clamped for the same reason as the wired path above: `update_servers` panics
                 // above `DNS_MAX_SERVER_COUNT`, and the count comes from the DHCP lease.

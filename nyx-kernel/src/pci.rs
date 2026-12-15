@@ -135,6 +135,31 @@ fn setup_wifi_msi(dev: &PciDevice, vector: u8) {
 /// Bind the Intel AX201 CNVi Wi-Fi card: enable bus-master, map BAR0, run Phase-1 bring-up
 /// (identity read of HW_REV) and Phase-2 DMA transport allocation, then stash the driver.
 /// Guarded so it never double-binds and never blocks the rest of boot on failure.
+/// Bind QEMU's Intel e1000 (82540EM) to the wired stack — see drivers/net/e1000.rs. `mmio_phys`
+/// is BAR0. Polled: interrupts stay masked. Ignored if a wired NIC is already bound.
+pub fn bind_e1000(dev: &PciDevice, mmio_phys: u64) {
+    if mmio_phys == 0 || crate::drivers::net::NET_DRIVER.lock().is_some() { return; }
+    crate::serial_println!("[PCI] Binding Intel e1000 at {:#x}", mmio_phys);
+    // Memory space + bus master: the NIC DMAs descriptors and frames.
+    let cmd = PciDriver::read_config(dev.bus, dev.device, dev.func, 0x04) | 0x06;
+    let address = 0x80000000u32 | ((dev.bus as u32) << 16) | ((dev.device as u32) << 11) | ((dev.func as u32) << 8) | 0x04;
+    unsafe { Port::<u32>::new(0xCF8).write(address); Port::<u32>::new(0xCFC).write(cmd); }
+    let mmio_virt = match unsafe { crate::memory::map_mmio(mmio_phys, 0x20000) } {
+        Ok(v) => v,
+        Err(e) => { crate::serial_println!("[PCI] e1000: MMIO map failed: {}", e); return; }
+    };
+    let mut nic = crate::drivers::net::e1000::E1000Driver::new(mmio_virt);
+
+    use smoltcp::iface::{Config, Interface};
+    use smoltcp::wire::{EthernetAddress, HardwareAddress};
+    let mut config = Config::new();
+    config.hardware_addr = Some(HardwareAddress::Ethernet(EthernetAddress::from_bytes(&nic.mac_address)));
+    config.random_seed = crate::random::seed_u64();
+    let iface = Interface::new(config, &mut nic);
+    *crate::drivers::net::NET_DRIVER.lock() = Some(crate::drivers::net::WiredDriver::E1000(nic));
+    *crate::drivers::net::NET_IFACE.lock() = Some(iface);
+}
+
 pub fn bind_intel_wifi(dev: &PciDevice) {
     if crate::drivers::net::WIFI_DRIVER.lock().is_some() {
         return; // already bound by the other enumeration path
@@ -254,9 +279,14 @@ fn enumerate_pci_legacy() {
                     bind_intel_wifi(&dev);
                 }
                 
+                if dev.vendor_id == 0x8086 && matches!(dev.device_id, 0x100E | 0x100F) {
+                    let bar0 = driver.get_bar_address(&dev, 0).unwrap_or(0);
+                    bind_e1000(&dev, bar0);
+                }
+
                 if dev.vendor_id == 0x10ec && matches!(dev.device_id, 0x8168 | 0x8125 | 0x8169 | 0x8136 | 0x8167) {
                     crate::serial_println!("[PCI] Binding Realtek Ethernet Driver...");
-                    
+
                     let mut cmd = PciDriver::read_config(dev.bus, dev.device, dev.func, 0x04);
                     cmd |= 0x06; 
                     let address = 0x80000000 | ((dev.bus as u32) << 16) | ((dev.device as u32) << 11) | ((dev.func as u32) << 8) | 0x04;
@@ -326,7 +356,7 @@ fn enumerate_pci_legacy() {
                         
                         let iface = Interface::new(config, &mut eth_driver);
 
-                        *crate::drivers::net::NET_DRIVER.lock() = Some(eth_driver);
+                        *crate::drivers::net::NET_DRIVER.lock() = Some(crate::drivers::net::WiredDriver::Rtl(eth_driver));
                         *crate::drivers::net::NET_IFACE.lock() = Some(iface);
                     }
                 }
@@ -435,7 +465,15 @@ fn scan_bus_range(base_addr: u64, start_bus: u8, end_bus: u8) {
                                     };
                                     bind_intel_wifi(&wifi_dev);
                                 }
-                                
+
+                                if vendor_id == 0x8086 && matches!(device_id, 0x100E | 0x100F) {
+                                    let e_dev = PciDevice { bus, device, func, vendor_id, device_id, class_id: class_code, subclass_id: subclass };
+                                    let bar0 = PciDriver::read_config(bus, device, func, 0x10);
+                                    let mut phys = (bar0 & 0xFFFF_FFF0) as u64;
+                                    if bar0 & 0b100 != 0 { phys |= (PciDriver::read_config(bus, device, func, 0x14) as u64) << 32; }
+                                    bind_e1000(&e_dev, phys);
+                                }
+
                                 if vendor_id == 0x10ec && matches!(device_id, 0x8168 | 0x8125 | 0x8169 | 0x8136 | 0x8167) {
                                     crate::serial_println!("[PCI] Binding Realtek Ethernet Driver...");
                                     
@@ -524,7 +562,7 @@ fn scan_bus_range(base_addr: u64, start_bus: u8, end_bus: u8) {
 
                                     let iface = Interface::new(config, &mut eth_driver);
 
-                                    *crate::drivers::net::NET_DRIVER.lock() = Some(eth_driver);
+                                    *crate::drivers::net::NET_DRIVER.lock() = Some(crate::drivers::net::WiredDriver::Rtl(eth_driver));
                                     *crate::drivers::net::NET_IFACE.lock() = Some(iface);
                                 }
                             },
