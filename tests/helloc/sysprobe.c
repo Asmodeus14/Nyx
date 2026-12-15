@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h>
+#include <sys/eventfd.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -254,6 +256,33 @@ int main(int argc, char **argv) {
     unlinkat(dfd, "sysprobe.target", 0);
     close(dfd);
     close(p[0]); close(p[1]);
+
+    // curl's multi handle and Ladybird's event loop wake themselves through one. Missing, every
+    // curl transfer on Nyx failed with CURLE_OUT_OF_MEMORY.
+    section("eventfd");
+    int ev = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    check(ev >= 0, "eventfd(0, EFD_NONBLOCK|EFD_CLOEXEC)");
+    uint64_t v = 0;
+    errno = 0;
+    check(read(ev, &v, 8) < 0 && errno == EAGAIN, "reading a zero count is EAGAIN");
+    struct pollfd epf = { ev, POLLIN, 0 };
+    check(poll(&epf, 1, 0) == 0, "poll: not readable at zero");
+    v = 3; check(write(ev, &v, 8) == 8, "write 3");
+    v = 4; check(write(ev, &v, 8) == 8, "write 4");
+    epf.revents = 0;
+    check(poll(&epf, 1, 0) == 1 && (epf.revents & POLLIN), "poll: readable now");
+    v = 0;
+    check(read(ev, &v, 8) == 8 && v == 7, "one read takes the whole count (7)");
+    errno = 0;
+    check(read(ev, &v, 4) < 0 && errno == EINVAL, "a read shorter than 8 bytes is EINVAL");
+    close(ev);
+    int sem = eventfd(2, EFD_SEMAPHORE | EFD_NONBLOCK);
+    uint64_t a1 = 0, a2 = 0, a3 = 0;
+    read(sem, &a1, 8); read(sem, &a2, 8);
+    errno = 0;
+    int r3 = (int)read(sem, &a3, 8);
+    check(a1 == 1 && a2 == 1 && r3 < 0 && errno == EAGAIN, "EFD_SEMAPHORE: initval 2 reads as 1, 1, then EAGAIN");
+    close(sem);
 
     if (failures) printf("sysprobe: %d FAILURE(S)\n", failures);
     else printf("sysprobe: ALL PASSED (0 failures)\n");

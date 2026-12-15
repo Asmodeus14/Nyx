@@ -117,6 +117,18 @@ pub enum FileDescriptor {
     /// mapped MAP_SHARED, and handed to another process over a socket (B1). Ladybird's
     /// Core::AnonymousBuffer: every shared bitmap between its processes is one.
     MemFd(alloc::sync::Arc<MemFd>),
+    /// `eventfd(2)`: a 64-bit counter used as a wake-up signal. curl's multi handle creates one to
+    /// wake its poll loop (without it every transfer failed with CURLE_OUT_OF_MEMORY), and
+    /// Ladybird's event loop wakes itself the same way.
+    EventFd(alloc::sync::Arc<EventFd>),
+}
+
+/// The counter behind an eventfd. Like Nyx's pipes, a read with nothing to give is EAGAIN rather
+/// than a sleep — callers wait in poll(), which reports it readable when the count is non-zero.
+pub struct EventFd {
+    pub count: spin::Mutex<u64>,
+    /// EFD_SEMAPHORE: each read takes 1 instead of the whole count.
+    pub semaphore: bool,
 }
 
 /// F_SEAL_* bits, as Linux numbers them.

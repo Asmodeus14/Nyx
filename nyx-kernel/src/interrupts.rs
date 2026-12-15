@@ -766,6 +766,12 @@ fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
         // A memfd is memory: the same.
         FileDescriptor::File(_) | FileDescriptor::MemFd(_) => (true, true, false),
 
+        // Readable while the count is non-zero; writable while at least 1 more fits.
+        FileDescriptor::EventFd(ev) => {
+            let c = *ev.count.lock();
+            (c > 0, c < u64::MAX - 1, false)
+        }
+
         FileDescriptor::PipeRead(q) => {
             let has_data = !q.lock().is_empty();
             // ★ INVARIANT: callers must pass a descriptor BORROWED from the fd table, never a
@@ -4955,6 +4961,35 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             drop(t);
         },
 
+        290 | 284 => { // SYS_EVENTFD2(initval, flags) / SYS_EVENTFD(initval)
+            // A wake-up counter (see FileDescriptor::EventFd). Found missing by deps2: curl's multi
+            // handle creates one and every transfer failed with CURLE_OUT_OF_MEMORY without it.
+            // EFD_NONBLOCK is accepted and implied: like Nyx's pipes, an empty read is EAGAIN and
+            // callers wait in poll().
+            const EFD_SEMAPHORE: u64 = 0x1;
+            const EFD_NONBLOCK: u64 = 0x800;
+            const EFD_CLOEXEC: u64 = 0x8_0000;
+            let flags = if id == 290 { arg2 } else { 0 };
+            if flags & !(EFD_SEMAPHORE | EFD_NONBLOCK | EFD_CLOEXEC) != 0 { frame.rax = EINVAL as u64; return; }
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
+            let task = &mut percpu.scheduler.tasks[curr_idx];
+            let mut t = task.fd_table.lock();
+            match t.free_slot(3) {
+                Some(slot) => {
+                    let ev = crate::scheduler::EventFd {
+                        count: spin::Mutex::new(arg1 & 0xFFFF_FFFF), // initval is an unsigned int
+                        semaphore: flags & EFD_SEMAPHORE != 0,
+                    };
+                    t[slot] = Some(FileDescriptor::EventFd(alloc::sync::Arc::new(ev)));
+                    t.set_cloexec(slot, flags & EFD_CLOEXEC != 0);
+                    frame.rax = slot as u64;
+                }
+                None => frame.rax = EMFILE as u64,
+            }
+            drop(t);
+        },
+
         77 => { // SYS_FTRUNCATE(fd, length)
             let fd = arg1 as usize;
             let len = arg2 as i64;
@@ -7741,6 +7776,17 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                 let buf_slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
                 return open_file.read(buf_slice) as isize;
             },
+            FileDescriptor::EventFd(ev) => {
+                // An 8-byte count. Taken whole (or 1, with EFD_SEMAPHORE); zero is EAGAIN.
+                if len < 8 { return EINVAL as isize; }
+                let mut c = ev.count.lock();
+                if *c == 0 { return EAGAIN as isize; }
+                let v = if ev.semaphore { 1 } else { *c };
+                *c -= v;
+                drop(c);
+                unsafe { core::ptr::copy_nonoverlapping(v.to_ne_bytes().as_ptr(), buf_ptr, 8); }
+                return 8;
+            }
             FileDescriptor::MemFd(m) => {
                 // `buf_ptr` is the kernel bounce buffer here (see sys_read_internal).
                 let mut inner = m.inner.lock();
@@ -7906,6 +7952,19 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     if let Some(fd_enum) = &snap {
         match fd_enum {
             FileDescriptor::File(open_file) => return open_file.write(buf_slice) as isize,
+            FileDescriptor::EventFd(ev) => {
+                // Adds an 8-byte value. The count may never reach u64::MAX: a write that would is
+                // EAGAIN (it would block on Linux), and the value u64::MAX itself is EINVAL.
+                if len < 8 { return EINVAL as isize; }
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&buf_slice[..8]);
+                let v = u64::from_ne_bytes(b);
+                if v == u64::MAX { return EINVAL as isize; }
+                let mut c = ev.count.lock();
+                if *c > u64::MAX - 1 - v { return EAGAIN as isize; }
+                *c += v;
+                return 8;
+            }
             FileDescriptor::MemFd(m) => {
                 let mut inner = m.inner.lock();
                 let off = inner.offset;
