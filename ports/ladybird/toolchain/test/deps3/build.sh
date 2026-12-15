@@ -3,7 +3,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 V="${VCPKG_ROOT:-$HOME/vcpkg}"
-B="${DEPS3_BUILD:-$HOME/.cache/nyx-deps3}"
+B="${DEPS3_BUILD:-$HOME/.cache/nyx-deps3-$(echo "$HERE" | md5sum | cut -c1-8)}"  # one per source tree: CMake refuses a build dir configured from another
 export PATH=$(echo "$PATH" | tr ':' '\n' | grep -v '^/mnt/c' | paste -sd:)
 export PKG_CONFIG_PATH="$V/installed/x64-nyx-musl-static/lib/pkgconfig"
 export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
