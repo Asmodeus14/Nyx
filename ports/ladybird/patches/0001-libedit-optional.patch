@@ -1,0 +1,43 @@
+From 3e2ac6032e35dfca7bc9b0ffc45a2146aa46077d Mon Sep 17 00:00:00 2001
+From: nyx <nyx@localhost>
+Date: Tue, 15 Dec 2026 05:11:00 +0000
+Subject: [PATCH] Nyx: libedit is optional (only the js REPL uses it)
+
+---
+ Meta/CMake/check_for_dependencies.cmake | 3 ++-
+ Utilities/CMakeLists.txt                | 6 ++++--
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
+index 311dfa0f..2c72778b 100644
+--- a/Meta/CMake/check_for_dependencies.cmake
++++ b/Meta/CMake/check_for_dependencies.cmake
+@@ -3,7 +3,8 @@ include_guard()
+ find_package(PkgConfig REQUIRED)
+ 
+ if (NOT WIN32 AND NOT ANDROID)
+-    pkg_check_modules(LIBEDIT REQUIRED IMPORTED_TARGET libedit)
++    # Nyx: libedit is only the `js` REPL's line editor; without it, `js` is not built.
++    pkg_check_modules(LIBEDIT IMPORTED_TARGET libedit)
+ endif()
+ 
+ find_package(mimalloc CONFIG REQUIRED)
+diff --git a/Utilities/CMakeLists.txt b/Utilities/CMakeLists.txt
+index caa5dade..0ad4b7c2 100644
+--- a/Utilities/CMakeLists.txt
++++ b/Utilities/CMakeLists.txt
+@@ -1,7 +1,9 @@
+-ladybird_utility(js SOURCES js.cpp LIBS LibCrypto LibJS LibMain LibTextCodec LibGC)
++if (WIN32 OR ANDROID OR LIBEDIT_FOUND)
++    ladybird_utility(js SOURCES js.cpp LIBS LibCrypto LibJS LibMain LibTextCodec LibGC)
++endif()
+ ladybird_utility(wasm SOURCES wasm.cpp LIBS LibFileSystem LibWasm LibMain LibJS LibCrypto LibGC)
+ 
+-if (NOT WIN32 AND NOT ANDROID)
++if (NOT WIN32 AND NOT ANDROID AND LIBEDIT_FOUND)
+     target_link_libraries(js PRIVATE PkgConfig::LIBEDIT)
+ endif()
+ 
+-- 
+2.43.0
+

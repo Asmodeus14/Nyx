@@ -1,0 +1,13 @@
+{
+  "name": "angle",
+  "version-string": "chromium_7258",
+  "port-version": 100,
+  "description": "Nyx stand-in for ANGLE: the real ANGLE headers (chromium/7258, as Ladybird pins) plus no-op libEGL/libGLESv2. Nyx has no GPU path for Ladybird, so WebGL reports no display and is unavailable; everything else builds unchanged.",
+  "license": "BSD-3-Clause",
+  "dependencies": [
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}
