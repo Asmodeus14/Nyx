@@ -26,6 +26,9 @@
 #include <ctime>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 static int failures;
@@ -48,9 +51,74 @@ static size_t collect(char* p, size_t sz, size_t n, void* ud)
     return sz * n;
 }
 
+// One timed getaddrinfo, printed on one line. Used at the very start (a fresh process) and again
+// just before curl, to tell "the lookup never works here" from "something earlier breaks it".
+static void timed_lookup(char const* when)
+{
+    timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    addrinfo hints {};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    int gai = getaddrinfo("example.com", "443", &hints, &res);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    char ip[INET_ADDRSTRLEN] = "?";
+    if (gai == 0 && res)
+        inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, ip, sizeof ip);
+    std::printf("        getaddrinfo(example.com) [%s] -> %s in %ld ms\n", when, gai == 0 ? ip : gai_strerror(gai), ms);
+    std::fflush(stdout);
+    if (res)
+        freeaddrinfo(res);
+}
+
+// The exact exchange udpprobe does (which works on the Dell): one A query for example.com to the
+// first resolv.conf nameserver, sendto + poll + recvmsg. Prints what happened.
+static void manual_query()
+{
+    char ns[64] = "";
+    if (FILE* rc = std::fopen("/etc/resolv.conf", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof line, rc))
+            if (std::sscanf(line, "nameserver %63s", ns) == 1)
+                break;
+        std::fclose(rc);
+    }
+    if (!ns[0]) {
+        std::printf("        manual query: no nameserver in /etc/resolv.conf\n");
+        return;
+    }
+    static unsigned char const q[] = { 0x4e, 0x59, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01 };
+    int d = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    sockaddr_in rs {};
+    rs.sin_family = AF_INET;
+    rs.sin_port = htons(53);
+    inet_pton(AF_INET, ns, &rs.sin_addr);
+    ssize_t s = sendto(d, q, sizeof q, MSG_NOSIGNAL, reinterpret_cast<sockaddr*>(&rs), sizeof rs);
+    pollfd pf { d, POLLIN, 0 };
+    int pr = poll(&pf, 1, 3000);
+    unsigned char ans[512];
+    sockaddr_in from {};
+    iovec iov { ans, sizeof ans };
+    msghdr mh {};
+    mh.msg_name = &from;
+    mh.msg_namelen = sizeof from;
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    ssize_t r = pr == 1 ? recvmsg(d, &mh, 0) : -1;
+    std::printf("        manual query to %s: sendto %zd, poll %d, recvmsg %zd, sender %s\n", ns, s, pr, r,
+        r > 0 && std::memcmp(&from, &rs, sizeof rs) == 0 ? "matches" : "DIFFERS/none");
+    std::fflush(stdout);
+    close(d);
+}
+
 int main()
 {
     std::printf("deps2: ICU, OpenSSL, curl, freetype/harfbuzz/fontconfig on Nyx\n");
+    // In a FRESH process, before ICU or OpenSSL have run.
+    timed_lookup("fresh process");
     // Host runs (the Linux gate) use the host's copies of the same files.
     if (access(FONT, R_OK) != 0) {
         FONT = "/mnt/c/CODE/nyx/libs/meridian/fonts/Inter-Regular.ttf";
@@ -133,26 +201,9 @@ int main()
         } else {
             std::printf("        resolv.conf: cannot open\n");
         }
-        std::printf("        getaddrinfo(example.com) ...\n");
-        std::fflush(stdout);
-        {
-            timespec t0, t1;
-            clock_gettime(CLOCK_MONOTONIC, &t0);
-            addrinfo hints {};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            addrinfo* res = nullptr;
-            int gai = getaddrinfo("example.com", "443", &hints, &res);
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-            char ip[INET_ADDRSTRLEN] = "?";
-            if (gai == 0 && res)
-                inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, ip, sizeof ip);
-            std::printf("        getaddrinfo -> %s (%s) in %ld ms\n", gai == 0 ? ip : gai_strerror(gai), gai == 0 ? "ok" : "error", ms);
-            std::fflush(stdout);
-            if (res)
-                freeaddrinfo(res);
-        }
+        manual_query();
+        timed_lookup("before curl, 1st");
+        timed_lookup("before curl, 2nd");
         std::printf("        curl GET https://example.com/ (verbose log follows) ...\n");
         std::fflush(stdout);
         CURL* c = curl_easy_init();

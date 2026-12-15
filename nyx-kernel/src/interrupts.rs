@@ -8357,10 +8357,11 @@ fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
 
 // ===================== Ladybird prerequisites: the *at family and small file calls =====================
 
-/// A path argument for an *at call, resolved to an absolute path. Err is the errno.
 /// The text of the synthetic /etc/resolv.conf (see openat): the DHCP lease's DNS server, else the
 /// gateway (home routers answer DNS), else public resolvers. musl reads up to 3 `nameserver`
-/// lines. `timeout:2 attempts:2` bounds a lookup that gets no answer at ~4 s.
+/// lines. ★ In musl `timeout` is the TOTAL budget of a lookup (attempts split it into resend
+/// intervals), so this is musl's own default, 5 s with a resend at 2.5 s — 2 s total was too tight
+/// for a home router forwarding an uncached name upstream.
 fn resolv_conf_text() -> alloc::string::String {
     let snap = crate::drivers::net::WIFI_SNAPSHOT.lock();
     let ip = |o: usize| [snap.status[o], snap.status[o + 1], snap.status[o + 2], snap.status[o + 3]];
@@ -8376,9 +8377,11 @@ fn resolv_conf_text() -> alloc::string::String {
     if dns == [0; 4] && gw == [0; 4] {
         s.push_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
     }
-    s.push_str("options timeout:2 attempts:2\n");
+    s.push_str("options timeout:5 attempts:2\n");
     s
 }
+
+/// A path argument for an *at call, resolved to an absolute path. Err is the errno.
 
 fn at_path(dirfd: i64, ptr: u64) -> Result<alloc::string::String, i64> {
     let raw = unsafe { user_cstr_raw(ptr) }.ok_or(EFAULT)?;
