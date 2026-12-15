@@ -182,6 +182,11 @@ if [ -x "$HOME/nyx-toolchain/bin/nyx-clang++" ]; then
   if [ -f "$HOME/vcpkg/installed/x64-nyx-musl-static/lib/libmimalloc.a" ]; then
     bash "$ROOT/ports/ladybird/toolchain/test/deps1.sh" "$OUT/deps1" || echo "[helloc] deps1 build FAILED" >&2
   fi
+  # Stripped: with debug info deps1 + rustffi alone were 14 MB of the image, which is include_bytes!'d
+  # into the kernel (an image that grows past the last size that booted is a known boot risk).
+  for b in nyxtc rustffi deps1; do
+    [ -f "$OUT/$b" ] && "$HOME/nyx-toolchain/bin/nyx-strip" "$OUT/$b"
+  done
 else
   echo "[helloc] SKIP nyxtc -- run ports/ladybird/toolchain/setup-sysroot.sh" >&2
 fi

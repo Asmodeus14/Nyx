@@ -258,6 +258,26 @@ install_icon nyx         WindowServer
 #
 # The OFL licences ship WITH the fonts, which is the point of putting them here rather than leaving
 # them in the source tree where the binary that uses them cannot reach one.
+# CA certificates, for TLS from C code (curl/OpenSSL in the Ladybird dependency probes, and later
+# Ladybird's RequestServer). The host's bundle: ~180 KB, Mozilla's list as Ubuntu ships it.
+mkdir -p build_initrd/etc/ssl/certs
+if [ -f /etc/ssl/certs/ca-certificates.crt ]; then cp /etc/ssl/certs/ca-certificates.crt build_initrd/etc/ssl/certs/; fi
+
+# Ladybird dependency probe deps2 + ICU's data file: ~46 MB, so OPT-IN. The initrd is
+# include_bytes!'d into the kernel image (and re-extracted to the NVMe every boot), and an image that
+# suddenly doubles is exactly the size jump the "boot loader config section not found" history
+# warns about. NYX_LADYBIRD_DEPS=1 ./Build.sh for QEMU runs; `probes` skips deps2 when absent.
+rm -rf build_initrd/share build_initrd/apps/HelloC.nyx/deps2
+if [ "${NYX_LADYBIRD_DEPS:-0}" = 1 ]; then
+  if bash ports/ladybird/toolchain/test/deps2.sh build_initrd/apps/HelloC.nyx/deps2 \
+     && "$HOME/nyx-toolchain/bin/nyx-strip" build_initrd/apps/HelloC.nyx/deps2 \
+     && mkdir -p build_initrd/share/icu && cp "$HOME/dl/icu/icudt78l.dat" build_initrd/share/icu/; then
+    echo "[ladybird-deps] deps2 + ICU data included"
+  else
+    echo "  (ladybird-deps: deps2 build FAILED - not shipped)"
+  fi
+fi
+
 mkdir -p build_initrd/fonts
 cp libs/meridian/fonts/*.ttf build_initrd/fonts/
 cp libs/meridian/fonts/LICENSE-*.txt build_initrd/fonts/
@@ -305,7 +325,7 @@ fi
 # under /mnt/nvme, so it needed no change — but an archive that lists only `apps` silently ships a
 # system with no typefaces and no credentials.
 cd build_initrd
-tar -cf ../initrd.tar apps fonts etc
+tar -cf ../initrd.tar apps fonts etc $( [ -d share ] && echo share )
 cd ..
 cp initrd.tar nyx-kernel/src/initrd.tar
 touch nyx-kernel/src/main.rs

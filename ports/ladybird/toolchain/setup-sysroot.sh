@@ -40,6 +40,15 @@ cp -r "$M/arch/x86_64/bits/." "$SYSROOT/usr/include/bits/"
 cp -r "$M/obj/include/bits/." "$SYSROOT/usr/include/bits/"
 cp "$M"/lib/*.a "$M"/lib/*.o "$SYSROOT/usr/lib/"
 
+# Linux kernel UAPI headers (linux/*.h, asm/*.h, asm-generic/*.h), as every musl toolchain ships
+# them beside libc (Alpine's linux-headers, musl-cross-make's headers_install). Nyx speaks the Linux
+# syscall ABI, so these describe it; they are kernel headers, with nothing glibc-specific in them.
+# OpenSSL (linux/mman.h), curl, SDL and others include them directly.
+for d in linux asm-generic mtd rdma sound video xen drm misc; do
+  [ -d "/usr/include/$d" ] && cp -r "/usr/include/$d" "$SYSROOT/usr/include/"
+done
+cp -r /usr/include/x86_64-linux-gnu/asm "$SYSROOT/usr/include/asm"
+
 # libc++ 21 (built against this musl).
 cp -r "$CXX_PREFIX/include/c++" "$SYSROOT/usr/include/"
 cp "$CXX_PREFIX"/lib/libc++.a "$CXX_PREFIX"/lib/libc++abi.a "$CXX_PREFIX"/lib/libunwind.a \
