@@ -188,18 +188,39 @@ int main(void) {
         0x4e, 0x59, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // id 0x4e59, RD, 1 question
         7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01,
     };
-    const char *resolvers[] = { "1.1.1.1", "8.8.8.8" };
+    // The network's own resolver first (Nyx synthesises /etc/resolv.conf from the DHCP lease),
+    // then the public ones. Each is tried and reported separately, so a run tells "user UDP is
+    // broken" apart from "this network blocks outside DNS".
+    static char lease_ns[64] = "";
+    FILE *rc = fopen("/etc/resolv.conf", "r");
+    if (rc) {
+        char line[128];
+        while (fgets(line, sizeof line, rc))
+            if (sscanf(line, "nameserver %63s", lease_ns) == 1) break;
+        fclose(rc);
+    }
+    printf("        /etc/resolv.conf: %s\n", rc ? (lease_ns[0] ? lease_ns : "(no nameserver line)") : "(cannot open)");
+    const char *resolvers[3] = { lease_ns, "1.1.1.1", "8.8.8.8" };
     int answered = 0;
-    for (int i = 0; i < 2 && !answered; i++) {
+    for (int i = 0; i < 3 && !answered; i++) {
+        if (!resolvers[i][0]) continue;
         int d = socket(AF_INET, SOCK_DGRAM, 0);
         struct timeval three = { 3, 0 };
         setsockopt(d, SOL_SOCKET, SO_RCVTIMEO, &three, sizeof three);
         struct sockaddr_in rs = sin_of(resolvers[i], 53);
-        if (sendto(d, q, sizeof q, 0, (struct sockaddr *)&rs, sizeof rs) != (ssize_t)sizeof q) { close(d); continue; }
+        long s0 = now_ms();
+        ssize_t sent = sendto(d, q, sizeof q, 0, (struct sockaddr *)&rs, sizeof rs);
+        if (sent != (ssize_t)sizeof q) {
+            printf("        %s: sendto returned %zd (errno %d)\n", resolvers[i], sent, errno);
+            close(d);
+            continue;
+        }
         unsigned char ans[512];
         memset(&from, 0, sizeof from);
         fl = sizeof from;
         r = (int)recvfrom(d, ans, sizeof ans, 0, (struct sockaddr *)&from, &fl);
+        if (r <= 0)
+            printf("        %s: sent %zd bytes, no reply (recvfrom %d, errno %d, after %ld ms)\n", resolvers[i], sent, r, errno, now_ms() - s0);
         if (r > 0) {
             answered = 1;
             printf("        %s answered %d bytes\n", resolvers[i], r);
@@ -211,7 +232,7 @@ int main(void) {
         }
         close(d);
     }
-    if (!answered) printf("  skip  no DNS reply from 1.1.1.1 or 8.8.8.8 within 3 s (no network?)\n");
+    if (!answered) printf("  skip  no DNS reply from any resolver within 3 s (no network?)\n");
 
     printf("udpprobe: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     fflush(stdout);

@@ -22,6 +22,10 @@
 #include <unicode/unistr.h>
 #include <unicode/uversion.h>
 #include <cstdlib>
+#include <arpa/inet.h>
+#include <ctime>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <unistd.h>
 
 static int failures;
@@ -118,7 +122,42 @@ int main()
         check(feats, "built with SSL, HTTP/2, brotli and zstd");
         if (v)
             std::printf("        curl %s, %s\n", v->version, v->ssl_version);
+        // Self-describing: on the Dell this section once hung for minutes with nothing on screen.
+        // Each step now prints before it runs, so the last line shown is where it stopped.
+        if (FILE* rc = std::fopen("/etc/resolv.conf", "r")) {
+            char line[128];
+            while (std::fgets(line, sizeof line, rc))
+                if (line[0] != '#')
+                    std::printf("        resolv.conf: %s", line);
+            std::fclose(rc);
+        } else {
+            std::printf("        resolv.conf: cannot open\n");
+        }
+        std::printf("        getaddrinfo(example.com) ...\n");
+        std::fflush(stdout);
+        {
+            timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            addrinfo hints {};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* res = nullptr;
+            int gai = getaddrinfo("example.com", "443", &hints, &res);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            char ip[INET_ADDRSTRLEN] = "?";
+            if (gai == 0 && res)
+                inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr, ip, sizeof ip);
+            std::printf("        getaddrinfo -> %s (%s) in %ld ms\n", gai == 0 ? ip : gai_strerror(gai), gai == 0 ? "ok" : "error", ms);
+            std::fflush(stdout);
+            if (res)
+                freeaddrinfo(res);
+        }
+        std::printf("        curl GET https://example.com/ (verbose log follows) ...\n");
+        std::fflush(stdout);
         CURL* c = curl_easy_init();
+        curl_easy_setopt(c, CURLOPT_VERBOSE, 1L); // to stderr, which `probes` captures
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         std::string body;
         curl_easy_setopt(c, CURLOPT_URL, "https://example.com/");
         curl_easy_setopt(c, CURLOPT_CAINFO, CA);
