@@ -785,6 +785,7 @@ pub fn poll_wifi() {
 
         gate_dns_on_source_address(iface, sockets, *dns_handle, "WIFI");
 
+        driver.rx_budget = WIFI_RX_BUDGET; // bounds this (masked) poll — see poll_network
         let _ = iface.poll(timestamp, driver, sockets);
 
         // ── Lease maintenance ───────────────────────────────────────────────────────────────────
@@ -924,8 +925,26 @@ pub fn poll_network() {
     // nothing ever blocks on a WIFI_* lock with interrupts off — the tray and picker syscalls read
     // the masked WIFI_SNAPSHOT instead, and the scan/connect/disconnect arms enable IF before they
     // touch the driver. So a preemptible holder here closes no cycle.
-    poll_wifi();
+    //
+    // ★★★ UPDATE 2026-12-15 — it is masked again, because UNMASKED IT LIVELOCKS. With interrupts on,
+    // the idle task could be preempted WHILE HOLDING WIFI_DRIVER/IFACE/SOCKETS. Any syscall that then
+    // needs WIFI_SOCKETS (with_sockets: every socket op) spins for it with IF on — and the scheduler
+    // only runs the idle task when NO other task is ready (scheduler.rs, fallback_idle_idx). A
+    // spinning task is always ready, so the holder never ran again: a permanent hang. Dell symptoms:
+    // the first network request after an idle spell failed ("timed out", the retry worked), and
+    // curl — two threads hitting the socket set at once — hung for minutes with no output at all,
+    // past its own timeouts. Invisible in QEMU, whose wired stack has always polled masked.
+    //
+    // The starvation described above does not return: the idle loop HALTS with interrupts enabled
+    // after every poll (nyx_idle_task: enable_and_hlt), so the timer always gets its window between
+    // polls, and each poll is now bounded (WIFI_RX_BUDGET frames) so a beacon flood cannot stretch
+    // one masked section.
+    x86_64::instructions::interrupts::without_interrupts(poll_wifi);
 }
+
+/// The most received frames one masked `poll_wifi` hands to smoltcp. The rest wait for the next
+/// poll (the RX ring holds hundreds), so a beacon flood cannot make a masked section long.
+pub const WIFI_RX_BUDGET: u32 = 32;
 
 fn poll_network_locked() {
     let was_pending = NETWORK_PENDING.swap(false, Ordering::Acquire);

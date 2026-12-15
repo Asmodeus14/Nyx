@@ -633,6 +633,7 @@ pub struct IntelWifiDriver {
     topology_up: bool,                // the fw context topology has been built (its ADD actions are spent)
     topology_bssid: [u8; 6],          // which BSS that topology is tuned to
     gtk_idx: u8,                      // KeyID of the installed GTK (0xff = none); for NETTRACE
+    pub rx_budget: u32,               // frames receive() may still hand over this poll (poll_wifi sets it)
     keys_installed: bool,             // PTK/GTK sit in the fw key slots (must be removed on teardown)
     fw_dead: bool,                    // the fw asserted; nothing will work again until a reboot
     /// Status code from the last auth/assoc response. 0xFFFF = a reply arrived carrying no status
@@ -756,6 +757,7 @@ impl IntelWifiDriver {
             topology_up: false,
             topology_bssid: [0; 6],
             gtk_idx: 0xff,
+            rx_budget: u32::MAX,
             keys_installed: false,
             fw_dead: false,
             last_mgmt_status: 0xFFFF,
@@ -3927,6 +3929,9 @@ impl smoltcp::phy::Device for IntelWifiDriver {
     fn receive<'a>(&'a mut self, _t: smoltcp::time::Instant)
         -> Option<(Self::RxToken<'a>, Self::TxToken<'a>)>
     {
+        // Per-poll budget (set by poll_wifi): keeps each interrupts-masked poll short.
+        if self.rx_budget == 0 { return None; }
+        self.rx_budget -= 1;
         let frame = unsafe { self.rx_ethernet() }?;
         Some((WifiRxToken(frame), WifiTxToken(self)))
     }
