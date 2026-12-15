@@ -1,0 +1,59 @@
+From 46c3c3498f51f95d7967a96d4930b9181143a8a4 Mon Sep 17 00:00:00 2001
+From: nyx <nyx@localhost>
+Date: Tue, 15 Dec 2026 12:56:29 +0000
+Subject: [PATCH] Nyx: a GUI framework of its own (placeholder ladybird target,
+ no Qt)
+
+---
+ UI/Nyx/CMakeLists.txt       |  5 +++++
+ UI/Nyx/main.cpp             | 10 ++++++++++
+ UI/cmake/GUIFramework.cmake |  4 ++++
+ 3 files changed, 19 insertions(+)
+ create mode 100644 UI/Nyx/CMakeLists.txt
+ create mode 100644 UI/Nyx/main.cpp
+
+diff --git a/UI/Nyx/CMakeLists.txt b/UI/Nyx/CMakeLists.txt
+new file mode 100644
+index 00000000..2178a465
+--- /dev/null
++++ b/UI/Nyx/CMakeLists.txt
+@@ -0,0 +1,5 @@
++# The Nyx front-end. For now a placeholder `ladybird` target: it exists so that ENABLE_GUI_TARGETS
++# builds the helper processes (WebContent, RequestServer, ImageDecoder, Compositor) and test-web
++# without Qt. The real front-end — frames shown in a Meridian window, input sent back — grows here.
++add_executable(ladybird main.cpp)
++create_ladybird_bundle(ladybird)
+diff --git a/UI/Nyx/main.cpp b/UI/Nyx/main.cpp
+new file mode 100644
+index 00000000..6ce73472
+--- /dev/null
++++ b/UI/Nyx/main.cpp
+@@ -0,0 +1,10 @@
++/*
++ * Ladybird on Nyx — front-end placeholder. See CMakeLists.txt next to this file.
++ */
++#include <stdio.h>
++
++int main()
++{
++    fprintf(stderr, "ladybird: the Nyx front-end is not written yet; use test-web for headless runs.\n");
++    return 1;
++}
+diff --git a/UI/cmake/GUIFramework.cmake b/UI/cmake/GUIFramework.cmake
+index 3952280e..602d3830 100644
+--- a/UI/cmake/GUIFramework.cmake
++++ b/UI/cmake/GUIFramework.cmake
+@@ -5,6 +5,10 @@ if (ANDROID OR VCPKG_TARGET_ANDROID)
+ elseif (APPLE)
+     set(_possible_guis "AppKit" "Qt")
+     set(_default_gui "AppKit")
++elseif (NYX)
++    # Nyx (set by the Nyx toolchain file): its own front-end, drawing into a Meridian window.
++    set(_possible_guis "Nyx")
++    set(_default_gui "Nyx")
+ else()
+     set(_possible_guis "Qt")
+     set(_default_gui "Qt")
+-- 
+2.43.0
+
