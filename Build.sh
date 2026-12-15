@@ -267,7 +267,8 @@ if [ -f /etc/ssl/certs/ca-certificates.crt ]; then cp /etc/ssl/certs/ca-certific
 # include_bytes!'d into the kernel image (and re-extracted to the NVMe every boot), and an image that
 # suddenly doubles is exactly the size jump the "boot loader config section not found" history
 # warns about. NYX_LADYBIRD_DEPS=1 ./Build.sh for QEMU runs; `probes` skips deps2 when absent.
-rm -rf build_initrd/share build_initrd/apps/HelloC.nyx/deps2
+# deps3 (skia, SDL3, dav1d/libavif, libjxl; ~15 MB) rides along under the same switch.
+rm -rf build_initrd/share build_initrd/apps/HelloC.nyx/deps2 build_initrd/apps/HelloC.nyx/deps3
 if [ "${NYX_LADYBIRD_DEPS:-0}" = 1 ]; then
   if bash ports/ladybird/toolchain/test/deps2.sh build_initrd/apps/HelloC.nyx/deps2 \
      && "$HOME/nyx-toolchain/bin/nyx-strip" build_initrd/apps/HelloC.nyx/deps2 \
@@ -275,6 +276,12 @@ if [ "${NYX_LADYBIRD_DEPS:-0}" = 1 ]; then
     echo "[ladybird-deps] deps2 + ICU data included"
   else
     echo "  (ladybird-deps: deps2 build FAILED - not shipped)"
+  fi
+  if bash ports/ladybird/toolchain/test/deps3/build.sh build_initrd/apps/HelloC.nyx/deps3 \
+     && "$HOME/nyx-toolchain/bin/nyx-strip" build_initrd/apps/HelloC.nyx/deps3; then
+    echo "[ladybird-deps] deps3 included"
+  else
+    echo "  (ladybird-deps: deps3 build FAILED - not shipped)"
   fi
 fi
 

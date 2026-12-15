@@ -25,12 +25,12 @@ pub const DIR: &str = "/mnt/nvme/apps/HelloC.nyx/";
 /// broken basic primitive is reported before the probes built on top of it.
 pub const ALL: &[&str] = &[
     "smoke", "sysprobe", "lazyprobe", "threadgrp", "fdshare", "fdpass", "shmprobe", "ladyprep", "execprobe",
-    "eventloop", "udpprobe", "nyxtc", "rustffi", "deps1", "deps2",
+    "eventloop", "udpprobe", "nyxtc", "rustffi", "deps1", "deps2", "deps3",
 ];
 
 /// Probes only some images carry. Absent from a run of `probes` is a SKIP, not a failure: deps2
 /// needs ~46 MB (ICU data + the libraries) and is only in images built with NYX_LADYBIRD_DEPS=1.
-pub const OPTIONAL: &[&str] = &["deps2"];
+pub const OPTIONAL: &[&str] = &["deps2", "deps3"];
 
 /// The full output of the last run.
 pub const LOG_PATH: &str = "/mnt/nvme/probes.log";
