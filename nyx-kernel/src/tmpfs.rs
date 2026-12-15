@@ -138,6 +138,25 @@ impl FileSystem for TmpFs {
         }
     }
 
+    /// K2: /tmp is where Ladybird puts temporary files (StandardPaths::tempfile_directory).
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), FsError> {
+        let size = usize::try_from(size).map_err(|_| FsError::OutOfSpace)?;
+        let k = Self::key(path);
+        let cur = match self.nodes.get(&k) {
+            Some(Node::File(d)) => d.len(),
+            Some(Node::Dir) => return Err(FsError::PermissionDenied),
+            None => return Err(FsError::NotFound),
+        };
+        // Same cap rule as write_file: charge growth before allocating it.
+        if size > cur && self.used + (size - cur) > TMPFS_CAP { return Err(FsError::OutOfSpace); }
+        if let Some(Node::File(data)) = self.nodes.get_mut(&k) {
+            data.resize(size, 0); // a grown tail reads as zeros
+            if size < cur { data.shrink_to_fit(); }
+        }
+        self.used = self.used + size.saturating_sub(cur) - cur.saturating_sub(size);
+        Ok(())
+    }
+
     fn write_file(&mut self, path: &str, offset: usize, buf: &[u8]) -> Result<usize, FsError> {
         let k = Self::key(path);
         if !self.nodes.contains_key(&k) {

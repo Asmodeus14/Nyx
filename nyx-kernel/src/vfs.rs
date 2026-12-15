@@ -91,7 +91,7 @@ pub trait FileSystem: Send + Sync {
     fn symlink(&mut self, _target: &str, _path: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn readlink(&self, _path: &str) -> Result<String, FsError> { Err(FsError::Unsupported) }
     /// Set a regular file's length: shrink, or grow with zeros.
-    fn truncate(&self, _path: &str, _size: u64) -> Result<(), FsError> { Err(FsError::Unsupported) }
+    fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), FsError> { Err(FsError::Unsupported) }
 
     // 🔥 MILESTONE 1.7: Sync/Flush to commit Journal to physical disk
     fn sync(&mut self) -> Result<(), FsError> { Ok(()) }
@@ -404,8 +404,8 @@ impl VirtualFileSystem {
     /// driver without truncate.
     pub fn truncate(&self, path: &str, size: u64) -> bool {
         let Some((mount_point, rel_path)) = self.resolve_mount(path) else { return false };
-        let mounts = self.mounts.lock();
-        let Some(driver) = mounts.get(&mount_point) else { return false };
+        let mut mounts = self.mounts.lock();
+        let Some(driver) = mounts.get_mut(&mount_point) else { return false };
         driver.truncate(&rel_path, size).is_ok()
     }
 }

@@ -321,7 +321,7 @@ impl crate::vfs::FileSystem for NvmeLwExt4Fs {
         if unsafe { nyx_fs_symlink(c_target.as_ptr(), c_path.as_ptr()) == 1 } { Ok(()) } else { Err(FsError::IoError) }
     }
 
-    fn truncate(&self, path: &str, size: u64) -> Result<(), FsError> {
+    fn truncate(&mut self, path: &str, size: u64) -> Result<(), FsError> {
         let c_path = to_c_path(path);
         if unsafe { nyx_fs_truncate(c_path.as_ptr(), size) } == 1 { Ok(()) } else { Err(FsError::IoError) }
     }
