@@ -26,11 +26,19 @@ pub const DIR: &str = "/mnt/nvme/apps/HelloC.nyx/";
 pub const ALL: &[&str] = &[
     "smoke", "sysprobe", "lazyprobe", "threadgrp", "fdshare", "fdpass", "shmprobe", "ladyprep", "execprobe",
     "eventloop", "udpprobe", "nyxtc", "rustffi", "deps1", "deps2", "deps3",
+    // Ladybird's OWN tests (Tests/AK, Tests/LibCore), cross-built for Nyx by ports/ladybird.
+    "TestString", "TestHashMap", "TestFormat", "TestJSON", "TestLibCoreEventLoop", "TestLibCoreDeferredInvoke",
+    "TestLibCorePromise", "TestLibCoreAnonymousBuffer", "TestLibCoreSharedSingleProducerCircularQueue",
+    "TestLibCoreStream",
 ];
 
-/// Probes only some images carry. Absent from a run of `probes` is a SKIP, not a failure: deps2
-/// needs ~46 MB (ICU data + the libraries) and is only in images built with NYX_LADYBIRD_DEPS=1.
-pub const OPTIONAL: &[&str] = &["deps2", "deps3"];
+/// Probes only some images carry. Absent from a run of `probes` is a SKIP, not a failure: these
+/// are only in images built with NYX_LADYBIRD_DEPS=1 (deps2 alone needs ~46 MB of ICU data).
+pub const OPTIONAL: &[&str] = &[
+    "deps2", "deps3", "TestString", "TestHashMap", "TestFormat", "TestJSON", "TestLibCoreEventLoop",
+    "TestLibCoreDeferredInvoke", "TestLibCorePromise", "TestLibCoreAnonymousBuffer",
+    "TestLibCoreSharedSingleProducerCircularQueue", "TestLibCoreStream",
+];
 
 /// The full output of the last run.
 pub const LOG_PATH: &str = "/mnt/nvme/probes.log";
@@ -261,6 +269,9 @@ fn spawn(name: &str) -> Result<Running, String> {
         sys_dup2(wr, 2);
         sys_close(rd);
         sys_close(wr);
+        // Run from the probe directory: Ladybird's TestLibCoreStream opens "./long_lines.txt".
+        static PROBE_DIR_C: &[u8] = b"/mnt/nvme/apps/HelloC.nyx\0";
+        syscall(80, PROBE_DIR_C.as_ptr() as u64, 0, 0, 0, 0, 0); // chdir
         sys_execve(&path);
         sys_write(1, b"probes: execve failed\n");
         sys_exit(127);
@@ -296,14 +307,19 @@ fn is_fail_line(l: &str) -> bool {
 fn summary_line(text: &str) -> Option<&str> {
     text.lines()
         .rev()
-        .find(|l| l.contains("ALL PASSED") || l.contains(": FAILED") || l.contains("SUMMARY"))
+        .find(|l| {
+            l.contains("ALL PASSED") || l.contains(": FAILED") || l.contains("SUMMARY")
+                // Ladybird's LibTest: "All 7 tests passed." / "Out of 7 tests, 5 passed and 2 failed."
+                || (l.starts_with("All ") && l.contains(" tests passed"))
+                || (l.starts_with("Out of ") && l.contains(" failed"))
+        })
 }
 
 fn judge(text: &str, exited: Option<i64>) -> Verdict {
     let Some(code) = exited else { return Verdict::Hung };
     let fails = text.lines().any(is_fail_line);
     let summary_ok = summary_line(text)
-        .map(|s| s.contains("ALL PASSED") || s.contains("fail=0 "))
+        .map(|s| s.contains("ALL PASSED") || s.contains("fail=0 ") || (s.starts_with("All ") && s.contains(" tests passed")))
         .unwrap_or(false);
     // A probe that died before printing its summary has not passed, whatever its exit code says.
     if (code == 0 || code == -1) && !fails && summary_ok {

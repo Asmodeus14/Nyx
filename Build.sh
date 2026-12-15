@@ -283,6 +283,16 @@ if [ "${NYX_LADYBIRD_DEPS:-0}" = 1 ]; then
   else
     echo "  (ladybird-deps: deps3 build FAILED - not shipped)"
   fi
+  # Ladybird's own AK/LibCore tests, if ports/ladybird/configure.sh + a build of them has run.
+  # TestLibCoreStream reads its data files from the working directory (probes chdirs there).
+  LBT="$HOME/ladybird/Build/nyx/bin"
+  for t in TestString TestHashMap TestFormat TestJSON TestLibCoreEventLoop TestLibCoreDeferredInvoke \
+           TestLibCorePromise TestLibCoreAnonymousBuffer TestLibCoreSharedSingleProducerCircularQueue TestLibCoreStream; do
+    rm -f "build_initrd/apps/HelloC.nyx/$t"
+    if [ -f "$LBT/$t" ]; then "$HOME/nyx-toolchain/bin/nyx-strip" -o "build_initrd/apps/HelloC.nyx/$t" "$LBT/$t"; fi
+  done
+  cp "$HOME"/ladybird/Tests/LibCore/{10kb.txt,long_lines.txt,small.txt} build_initrd/apps/HelloC.nyx/ 2>/dev/null || true
+  echo "[ladybird-deps] Ladybird tests: $(ls build_initrd/apps/HelloC.nyx/ | grep -c '^Test')"
 fi
 
 mkdir -p build_initrd/fonts

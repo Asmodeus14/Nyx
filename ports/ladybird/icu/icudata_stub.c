@@ -13,9 +13,26 @@
  *
  * Unchanged layout from ICU: a 32-byte header, then a table of contents with zero entries.
  */
+#include <stdlib.h>
+#include <unicode/putil.h>
 #include <unicode/udata.h>
 #include <unicode/utypes.h>
 #include <unicode/uversion.h>
+#include <unistd.h>
+
+/*
+ * Where Nyx keeps the one shared copy. ICU's compiled-in default directory is the BUILD machine's
+ * vcpkg prefix, which does not exist on Nyx, and Ladybird never calls u_setDataDirectory itself.
+ * So, before main(): unless ICU_DATA says otherwise, point ICU here when the file is present.
+ * (On a Linux host the file is absent and nothing changes.)
+ */
+#define NYX_ICU_DATA_DIR "/mnt/nvme/share/icu"
+
+__attribute__((constructor)) static void nyx_icu_data_dir(void)
+{
+    if (getenv("ICU_DATA") == NULL && access(NYX_ICU_DATA_DIR "/" U_ICUDATA_NAME ".dat", R_OK) == 0)
+        u_setDataDirectory(NYX_ICU_DATA_DIR);
+}
 
 typedef struct {
     uint16_t headerSize;

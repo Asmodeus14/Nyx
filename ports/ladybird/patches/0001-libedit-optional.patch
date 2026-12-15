@@ -1,12 +1,12 @@
-From 3e2ac6032e35dfca7bc9b0ffc45a2146aa46077d Mon Sep 17 00:00:00 2001
+From 1497f4f6eed6e75f5db6b116ab21ed59a4753a34 Mon Sep 17 00:00:00 2001
 From: nyx <nyx@localhost>
 Date: Tue, 15 Dec 2026 05:11:00 +0000
 Subject: [PATCH] Nyx: libedit is optional (only the js REPL uses it)
 
 ---
- Meta/CMake/check_for_dependencies.cmake | 3 ++-
- Utilities/CMakeLists.txt                | 6 ++++--
- 2 files changed, 6 insertions(+), 3 deletions(-)
+ Meta/CMake/check_for_dependencies.cmake |  3 ++-
+ Utilities/CMakeLists.txt                | 10 +++++++---
+ 2 files changed, 9 insertions(+), 4 deletions(-)
 
 diff --git a/Meta/CMake/check_for_dependencies.cmake b/Meta/CMake/check_for_dependencies.cmake
 index 311dfa0f..2c72778b 100644
@@ -23,7 +23,7 @@ index 311dfa0f..2c72778b 100644
  
  find_package(mimalloc CONFIG REQUIRED)
 diff --git a/Utilities/CMakeLists.txt b/Utilities/CMakeLists.txt
-index caa5dade..0ad4b7c2 100644
+index caa5dade..21bb0291 100644
 --- a/Utilities/CMakeLists.txt
 +++ b/Utilities/CMakeLists.txt
 @@ -1,7 +1,9 @@
@@ -38,6 +38,17 @@ index caa5dade..0ad4b7c2 100644
      target_link_libraries(js PRIVATE PkgConfig::LIBEDIT)
  endif()
  
+@@ -54,7 +56,9 @@ set(GIT_COMMIT_FILE "${CMAKE_BINARY_DIR}/COMMIT")
+ file(WRITE "${GIT_COMMIT_FILE}" "${GIT_COMMIT_HASH}\n")
+ 
+ if (NOT CMAKE_SKIP_INSTALL_RULES)
+-    install(TARGETS js COMPONENT js)
++    if (TARGET js)
++        install(TARGETS js COMPONENT js)
++    endif()
+     install(FILES "${GIT_COMMIT_FILE}" COMPONENT js DESTINATION .)
+ 
+     install(TARGETS wasm COMPONENT wasm)
 -- 
 2.43.0
 
