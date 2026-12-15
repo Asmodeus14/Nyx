@@ -37,7 +37,7 @@ flowchart TD
 | Low memory | Nothing below 1 MiB is ever handed out (`memory::LOW_MEM_RESERVED`) — the SMP real-mode trampoline lives there | 🟢 |
 | Paging | 4-level page tables via the `x86_64` crate; per-process CR3; `fork` clones the user half | 🟢 |
 | Kernel heap | `linked_list_allocator`, 64 MiB at `0x4444_4444_0000` (`allocator.rs`) | 🟢 |
-| User memory | `mmap`/`munmap`/`mprotect` (9/11/10); `brk` (12) is a stub returning 0 | 🟢 |
+| User memory | `mmap`/`munmap`/`mprotect` (9/11/10), **demand-paged**: anonymous mmap reserves (up to 4 GiB per call, `PROT_NONE` honoured) and the first touch commits a zeroed frame; `MAP_FIXED`/`MAP_FIXED_NOREPLACE`/hints as on Linux; one mmap cursor per address space. `brk` (12) is a stub returning 0 | 🟢 |
 | W^X | ELF segment permissions are honoured; user stacks are NX | 🟢 |
 | Shared memory | `create_shm_block` / `map_shm` (530/531), unmap/destroy (540/539) — window buffers | 🟢 |
 | MMIO for userspace | `map_user_mmio`, `sys_map_framebuffer` (508) | 🟢 |
@@ -109,7 +109,7 @@ Enough of Linux's ABI for Rust `std` (via Nyx's PAL) and **musl** to run unmodif
 | Directories / paths | 79 getcwd · 80 chdir · 82 rename · 83 mkdir · 84 rmdir · 87 unlink · 88 symlink · 266 symlinkat *(target stored verbatim)* · 89 readlink · 267 readlinkat *(`/proc/self/exe` answered from the task's exe path; there is no procfs)* · 217 getdents64 · 263 unlinkat · 258 mkdirat · 264 renameat · 316 renameat2 *(NOREPLACE only)* · 269 faccessat · 439 faccessat2 · 137 statfs · 138 fstatfs · 90/91/268 chmod/fchmod/fchmodat · 280 utimensat *(accepted, not stored: no modes or mtimes)* · 73 flock *(always granted, no lock table)* · 40 sendfile |
 | Descriptors / IPC | 22 pipe · 293 pipe2 · 32 dup · 33 dup2 · 292 dup3 · 53 socketpair — close-on-exec is tracked per fd (`Process::cloexec`) and applied by execve |
 | Readiness | 7 poll · 23 select · 271 ppoll · 270 pselect6 — all return `EINTR` when a caught signal arrives; the p-variants' temporary mask is restored before delivery (differs from Linux) |
-| Memory | 9 mmap · 10 mprotect · 11 munmap · 12 brk *(stub)* · 28 madvise *(DONTNEED/FREE zero private pages, CoW-safe; MAP_SHARED kept; other advice is a hint)* |
+| Memory | 9 mmap · 10 mprotect · 11 munmap · 12 brk *(stub)* · 28 madvise *(DONTNEED/FREE return private pages to the reservation — their frames are freed and the next touch reads zero; CoW-safe; MAP_SHARED kept; other advice is a hint)* |
 | Processes / threads | 56 clone · 57 fork · 58 *spawn_thread (Nyx-specific)* · 59 execve *(POSIX: path, argv, envp — Nyx apps use native 579)* · 60 exit · 231 exit_group · 61 wait4 · 39 getpid · 186 gettid · 110 getppid · 157 prctl *(PDEATHSIG, NAME)* · 158 arch_prctl · 218 set_tid_address · 24 sched_yield · 202 futex |
 | Signals | 13 rt_sigaction · 14 rt_sigprocmask · 15 rt_sigreturn · 62 kill · 200 tkill · 234 tgkill · 131 sigaltstack |
 | Time | 35 nanosleep · 96 gettimeofday · 228 clock_gettime · 229 clock_getres · 230 clock_nanosleep |

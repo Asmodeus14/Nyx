@@ -4,6 +4,34 @@ use alloc::collections::VecDeque;
 use crate::scheduler::{FileDescriptor, TaskState, WaitReason};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// The bump pointer for `mmap` placement, one per ADDRESS SPACE.
+///
+/// ★ It used to be a plain `u64` on each task, copied when a thread was created. Threads share one
+/// address space, so two threads that both mmap'd handed out the SAME addresses: the second
+/// mapping landed on the first and (because the page allocator keeps an existing page) the two
+/// threads silently shared memory each believed was its own. Any per-thread allocator arena
+/// (mimalloc's, LibGC's) would have been corrupted by its neighbour. Now every thread holds the
+/// same `Arc`, and a claim is one atomic step.
+pub struct MmapCursor(AtomicU64);
+
+impl MmapCursor {
+    pub fn new(at: u64) -> alloc::sync::Arc<MmapCursor> {
+        alloc::sync::Arc::new(MmapCursor(AtomicU64::new(at)))
+    }
+    pub fn get(&self) -> u64 { self.0.load(Ordering::Relaxed) }
+    /// Claim `len` bytes at an `align`-aligned address (`align` a power of two) and return it.
+    pub fn claim(&self, len: u64, align: u64) -> u64 {
+        let mut cur = self.0.load(Ordering::Relaxed);
+        loop {
+            let at = (cur + align - 1) & !(align - 1);
+            match self.0.compare_exchange_weak(cur, at + len, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return at,
+                Err(now) => cur = now,
+            }
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Elf64_Ehdr {
@@ -263,7 +291,7 @@ pub fn load_parsed(file_data: &[u8], img: &nyx_elfload::ElfImage<'_>) -> Result<
         for (page, f) in page_prot.iter() {
             let (w, x) = (f & PF_W != 0, f & PF_X != 0);
             if w && x { wx_pages += 1; }
-            unsafe { crate::memory::protect_user_range(*page, 1, w, x)? };
+            unsafe { crate::memory::protect_user_range(*page, 1, w, x, false)? };
         }
         crate::serial::bc("<prot");
         if wx_pages > 0 {
@@ -468,7 +496,9 @@ pub struct Process {
     pub cr3: PhysAddr,               
     pub saved_rsp: u64,              
     pub kernel_stack_top: u64,       
-    pub mmap_bump: u64,
+    /// Where the next address-less mmap goes. SHARED by every thread of a process (see
+    /// `MmapCursor`); fork and exec give the new address space its own.
+    pub mmap_bump: alloc::sync::Arc<MmapCursor>,
     /// Open descriptors and close-on-exec bits, SHARED by every thread of the process (see
     /// `FdTable`). Lock it with `.lock()`; never hold the guard across a yield.
     pub fd_table: alloc::sync::Arc<FdLock>,
@@ -579,7 +609,7 @@ impl Process {
             cr3: pml4_frame.start_address(),
             saved_rsp: kernel_stack, 
             kernel_stack_top: kernel_stack,
-            mmap_bump: 0x4000_0000_0000, 
+            mmap_bump: MmapCursor::new(0x4000_0000_0000), 
             fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],
@@ -620,7 +650,7 @@ impl Process {
             cr3: parent_cr3,
             saved_rsp: kernel_stack,
             kernel_stack_top: kernel_stack,
-            mmap_bump: 0x4000_0000_0000,
+            mmap_bump: MmapCursor::new(0x4000_0000_0000),
             fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],
@@ -671,7 +701,7 @@ impl Process {
             cr3: pml4_frame.start_address(),
             saved_rsp: kernel_stack,
             kernel_stack_top: kernel_stack,
-            mmap_bump: 0x4000_0000_0000,
+            mmap_bump: MmapCursor::new(0x4000_0000_0000),
             fd_table: alloc::sync::Arc::new(FdLock::new(FdTable::new())),
             pdeathsig: 0,
             comm: [0; 16],

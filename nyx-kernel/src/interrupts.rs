@@ -1427,6 +1427,21 @@ extern "x86-interrupt" fn pf_handler(mut stack_frame: InterruptStackFrame, error
         }
     }
 
+    // K1: DEMAND PAGING. A not-present fault on a page mmap reserved but nobody had touched: give
+    // it a zeroed frame and retry the instruction. Kernel-mode faults too — a syscall writing
+    // through a raw pointer into a fresh buffer (wait4's status, a signal frame on a new stack) is
+    // touching the caller's memory for the first time, not misbehaving. `Present` means another
+    // core populated the page between our access and the lock: retrying is also correct.
+    if !error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION) && cr2 < crate::uaccess::USER_TOP {
+        match crate::memory::populate_lazy(cr3, cr2) {
+            crate::memory::LazyFault::Populated | crate::memory::LazyFault::Present => {
+                if was_user { unsafe { core::arch::asm!("swapgs", options(nostack)); } }
+                return;
+            }
+            crate::memory::LazyFault::NotLazy => {}
+        }
+    }
+
     if error_code.contains(PageFaultErrorCode::USER_MODE) {
         crate::serial_println!("\n[SEGFAULT] User Process Terminated. Invalid Memory Access at: {:#x}", cr2);
         report_user_fault("SEGMENTATION FAULT", format_args!(
@@ -2291,7 +2306,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let fd = arg5 as isize;       
             let offset = frame.r9 as usize;     
             
-            if size == 0 || size > 0x200_0000 { frame.rax = ENOMEM as u64; return; }
+            // K1: anonymous memory is reserved, not committed, so the limit is page-table cost
+            // (MAX_RESERVE, 4 GiB), not RAM. It was 32 MiB, which failed every allocator that
+            // reserves an arena up front (mimalloc asks for 1 GiB). File mappings are still
+            // copied in eagerly, so they keep the old 32 MiB bound.
+            let cap = if fd == -1 { crate::memory::MAX_RESERVE as usize } else { 0x200_0000 };
+            if size == 0 || size > cap { frame.rax = ENOMEM as u64; return; }
             let num_pages = (size + 0xFFF) / 0x1000;
 
             // M1-T6: an explicit address is used as-is (a fixed mapping), so it must name USER
@@ -2313,18 +2333,57 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let task = &mut percpu.scheduler.tasks[curr_idx];
 
             if fd == -1 {
-                let target_addr = if addr == 0 {
-                    let next_addr = task.mmap_bump;
-                    task.mmap_bump += (num_pages as u64) * 0x1000;
-                    next_addr
-                } else { addr };
+                // K1: RESERVE the range; each page gets a zeroed frame on first touch (see
+                // memory::reserve_user_pages and the demand-paging branch of pf_handler).
+                //
+                // Placement follows Linux:
+                //   MAP_FIXED            exactly `addr`, replacing whatever was mapped there;
+                //   MAP_FIXED_NOREPLACE  exactly `addr`, or EEXIST if any of it is in use;
+                //   otherwise            `addr` is a HINT, used only if the whole range is free.
+                // ★ Every non-zero addr used to be treated as MAP_FIXED-without-the-unmap: a hint
+                // that overlapped live memory silently aliased it (the allocator kept the existing
+                // page). mimalloc passes aligned hints, and gets them on Linux only when free.
+                //
+                // Anonymous memory is data: NX regardless of PROT_EXEC. Anything wanting to
+                // execute here has to ask through mprotect, which is the whole point of W^X.
+                // PROT_WRITE is honoured, and PROT_NONE makes a reservation any access faults on.
+                const PROT_WRITE: u64 = 0x2;
+                const MAP_FIXED: u64 = 0x10;
+                const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+                let (prot, flags) = (arg3, arg4);
+                let write = prot & PROT_WRITE != 0;
+                let none = prot & 0x7 == 0;
+                let len = (num_pages as u64) * 0x1000;
+                use crate::memory::{reserve_user_pages, ReserveError};
 
-                // Anonymous memory is data: NX. Anything wanting to execute here has to ask for it
-                // through mprotect, which is the whole point of W^X.
-                match crate::memory::allocate_user_pages_at(target_addr, num_pages, false) {
-                    Ok(mapped_addr) => frame.rax = mapped_addr,
-                    Err(_) => frame.rax = ENOMEM as u64,
-                }
+                let result: Result<u64, i64> = if addr != 0 && flags & MAP_FIXED != 0 {
+                    crate::memory::unmap_user_pages(addr, num_pages);
+                    reserve_user_pages(addr, num_pages, write, false, none).map(|_| addr).map_err(|_| ENOMEM)
+                } else if addr != 0 && flags & MAP_FIXED_NOREPLACE != 0 {
+                    match reserve_user_pages(addr, num_pages, write, false, none) {
+                        Ok(()) => Ok(addr),
+                        Err(ReserveError::Occupied) => Err(EEXIST),
+                        Err(ReserveError::NoMemory) => Err(ENOMEM),
+                    }
+                } else {
+                    let hinted = addr != 0 && reserve_user_pages(addr, num_pages, write, false, none).is_ok();
+                    if hinted {
+                        Ok(addr)
+                    } else {
+                        // The cursor can run into a range an earlier HINT reserved; step past it.
+                        let mut out = Err(ENOMEM);
+                        for _ in 0..64 {
+                            let at = task.mmap_bump.claim(len, 0x1000);
+                            match reserve_user_pages(at, num_pages, write, false, none) {
+                                Ok(()) => { out = Ok(at); break; }
+                                Err(ReserveError::Occupied) => continue,
+                                Err(ReserveError::NoMemory) => break,
+                            }
+                        }
+                        out
+                    }
+                };
+                frame.rax = match result { Ok(a) => a, Err(e) => e as u64 };
             } else {
                 // B2: file-backed mappings. A memfd maps its OWN frames, shared (MAP_SHARED) or as
                 // a private copy; a regular file is copied in (read-only snapshot semantics).
@@ -2343,8 +2402,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // The address is chosen BEFORE any work, while `task` is still borrowed: the bump
                 // allocator lives on the task.
                 let target_addr = if addr == 0 {
-                    let next_addr = task.mmap_bump;
-                    task.mmap_bump += (num_pages as u64) * 0x1000;
+                    let next_addr = task.mmap_bump.claim((num_pages as u64) * 0x1000, 0x1000);
                     next_addr
                 } else { addr };
 
@@ -2403,7 +2461,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             }
                         }
                         if ok && !writable {
-                            ok = unsafe { crate::memory::protect_user_range(target_addr, num_pages, false, exec) }.is_ok();
+                            ok = unsafe { crate::memory::protect_user_range(target_addr, num_pages, false, exec, false) }.is_ok();
                         }
                         if !ok {
                             crate::memory::unmap_user_pages(target_addr, num_pages);
@@ -3515,7 +3573,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // (getppid is the same in every thread, as on Linux).
                 thread.tgid = parent.tgid;
                 thread.parent_pid = parent.parent_pid;
-                thread.mmap_bump = parent.mmap_bump;
+                thread.mmap_bump = parent.mmap_bump.clone(); // same address space, same cursor
                 thread.cwd = parent.cwd.clone();
                 // A thread is the same program, so it was launched with the same argument.
                 thread.launch_arg = parent.launch_arg.clone();
@@ -3616,7 +3674,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 // The forking PROCESS (its tgid), not the forking thread: getppid in the child must
                 // equal getpid in the parent whichever thread forked, and any thread may wait4 it.
                 child.parent_pid = Some(parent.tgid);
-                child.mmap_bump = parent.mmap_bump;
+                child.mmap_bump = crate::process::MmapCursor::new(parent.mmap_bump.get()); // a copy, not a share
                 // cwd is inherited, not reset — a child that silently starts at / would resolve
                 // every relative path somewhere its parent never intended.
                 child.cwd = parent.cwd.clone();
@@ -3740,7 +3798,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 let parent = &percpu.scheduler.tasks[curr_idx];
                 thread.tgid = parent.tgid;
                 thread.parent_pid = parent.parent_pid;
-                thread.mmap_bump = parent.mmap_bump;
+                thread.mmap_bump = parent.mmap_bump.clone(); // same address space, same cursor
                 thread.exe_path = parent.exe_path.clone();
 
                 // Share the descriptor table (B4: shared, not copied — see clone).
@@ -3969,7 +4027,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
                 // 🚨 THE FIX: Reset the bump allocator to a VALID canonical address! 🚨
                 // 0x1000_0000_0000 is safely inside the lower user half.
-                task.mmap_bump = 0x1000_0000_0000;
+                task.mmap_bump = crate::process::MmapCursor::new(0x1000_0000_0000);
 
                 
                 // 4. Flush the CPU TLB
@@ -4246,16 +4304,17 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // Range-check before walking anything: a page walk driven by an unchecked user address
             // would happily reach kernel PTEs.
             if !is_valid_user_ptr(addr as *const u8, len) { frame.rax = EFAULT as u64; return; }
-            // PROT_NONE means clearing PRESENT, which this kernel's fault handler would then read as
-            // a demand-paging miss rather than a protection error. Refused rather than half-done.
-            if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0 { frame.rax = EINVAL as u64; return; }
+            // K1: PROT_NONE works on reserved (never-touched) pages — the reserve-then-commit
+            // pattern allocators use. On committed pages it is still EINVAL (see protect_user_range).
+            let none = prot & (PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
 
             let pages = (len + 0xFFF) / 0x1000;
             frame.rax = match unsafe {
                 crate::memory::protect_user_range(
-                    addr, pages, prot & PROT_WRITE != 0, prot & PROT_EXEC != 0)
+                    addr, pages, prot & PROT_WRITE != 0, prot & PROT_EXEC != 0, none)
             } {
                 Ok(()) => 0,
+                Err("PROT_NONE on committed pages") => EINVAL as u64,
                 // POSIX: ENOMEM when the range contains pages that are not mapped.
                 Err(_) => ENOMEM as u64,
             };
@@ -7207,8 +7266,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = 0; return; }
             
             let task = &mut percpu.scheduler.tasks[curr_idx];
-            let target_addr = task.mmap_bump;
-            task.mmap_bump += (num_pages as u64) * 0x1000;
+            let target_addr = task.mmap_bump.claim((num_pages as u64) * 0x1000, 0x1000);
 
             // Anonymous memory is data: NX. See the mmap arm above.
             match crate::memory::allocate_user_pages_at(target_addr, num_pages, false) {
@@ -7386,8 +7444,6 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             let task = &mut percpu.scheduler.tasks[curr_idx];
             
-            // Align the bump allocator to a 2MB boundary to ensure SHM never overlaps with normal heap
-            let target_addr = (task.mmap_bump + 0x1FFFFF) & !0x1FFFFF; 
             
             let size = {
                 let reg = crate::memory::SHM_REGISTRY.lock();
@@ -7396,7 +7452,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             
             if size > 0 {
                 let num_pages = (size + 0xFFF) / 0x1000;
-                task.mmap_bump = target_addr + ((num_pages as u64) * 0x1000); 
+                // 2 MiB aligned, so SHM never shares a page table with the normal heap.
+                let target_addr = task.mmap_bump.claim((num_pages as u64) * 0x1000, 0x20_0000);
                 
                 if let Ok(vaddr) = crate::memory::map_shm_block(shm_id, target_addr) {
                     frame.rax = vaddr;

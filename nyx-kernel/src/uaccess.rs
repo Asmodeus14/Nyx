@@ -77,7 +77,14 @@ unsafe fn page_ok(cr3: u64, va: u64, write: bool) -> bool {
     let mut table = (cr3 + off) as *const u64;
     for level in (0..4).rev() {
         let idx = ((va >> (12 + 9 * level)) & 0x1FF) as usize;
-        let e = core::ptr::read_volatile(table.add(idx));
+        let mut e = core::ptr::read_volatile(table.add(idx));
+        if level == 0 && e & P == 0 {
+            // K1: a reserved page nobody has touched yet is still the caller's memory. Give it its
+            // frame now (zeroed), then judge it like any other page — a PROT_NONE reservation is
+            // not populated and stays a fault.
+            if crate::memory::populate_lazy(cr3, va) == crate::memory::LazyFault::NotLazy { return false; }
+            e = core::ptr::read_volatile(table.add(idx));
+        }
         if e & P == 0 || e & U == 0 { return false; }
         let leaf = level == 0 || (level <= 2 && e & PS != 0);
         if write && e & W == 0 && !(leaf && level == 0 && e & COW != 0) { return false; }

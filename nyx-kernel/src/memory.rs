@@ -569,15 +569,180 @@ unsafe fn pte_for(cr3: u64, vaddr: u64) -> Option<*mut u64> {
     Some(table.add(idx))
 }
 
+/// The leaf slot for `vaddr` if the page tables above it exist, PRESENT or not. `pte_for` answers
+/// "is there a page"; this answers "where would its entry live", which is what a reserved-but-
+/// untouched (lazy) page needs.
+unsafe fn pte_slot(cr3: u64, vaddr: u64) -> Option<*mut u64> {
+    let offset = PHYS_MEM_OFFSET;
+    let mut table = (cr3 + offset) as *mut u64;
+    for level in (1..=3).rev() {
+        let idx = ((vaddr >> (12 + 9 * level)) & 0x1FF) as usize;
+        let e = *table.add(idx);
+        if e & 1 == 0 { return None; }
+        if level <= 2 && (e & (1 << 7)) != 0 { return None; }
+        table = ((e & 0x000FFFFF_FFFFF000) + offset) as *mut u64;
+    }
+    Some(table.add(((vaddr >> 12) & 0x1FF) as usize))
+}
+
+// ── Demand paging (K1) ─────────────────────────────────────────────────────────────────────────
+//
+// An anonymous mmap RESERVES address space; a frame is allocated the first time a page is touched.
+// Before this every page was allocated and zeroed up front and mmap refused anything over 32 MiB,
+// so mimalloc's 1 GiB arena reservations (and LibGC's, and any allocator built the same way)
+// failed with ENOMEM on Nyx.
+//
+// A reserved page is a NON-PRESENT leaf carrying `PTE_LAZY`. The CPU ignores every other bit of a
+// non-present entry, so the rest of it records how the page should come to life: USER, WRITABLE
+// and NX in their usual places, and `PTE_LAZY_NONE` for a PROT_NONE reservation, which any access
+// must fault on. Its physical address field is 0: it owns no frame, so nothing that counts or frees
+// frames may treat it as a mapping (every such walker checks PRESENT first).
+//
+// Where they are handled:
+//   - `resolve_lazy_fault` (page-fault handler, user and kernel faults alike) gives the page a
+//     zeroed frame;
+//   - `user_addr_mapped` and uaccess's `page_ok` do the same before answering "is it mapped", so
+//     a syscall writing into a never-touched buffer works instead of returning EFAULT;
+//   - fork copies lazy entries verbatim (the child gets the same reservation, still zero);
+//   - munmap clears them; mprotect rewrites their bits; madvise(DONTNEED) turns committed private
+//     pages BACK into lazy ones, which finally returns their memory;
+//   - exit (`clear_user_address_space`) frees the tables under them; there is nothing else to free.
+//
+// Cost: the page tables are real. Reserving 1 GiB writes 262,144 entries in 512 page tables (2 MiB),
+// which is why one call is capped at `MAX_RESERVE`.
+const PTE_LAZY: u64 = 1 << 58;
+const PTE_LAZY_NONE: u64 = 1 << 57;
+const PTE_NX: u64 = 1 << 63;
+/// The largest single anonymous mapping (page-table cost 2 MiB per GiB reserved).
+pub const MAX_RESERVE: u64 = 4 << 30;
+
+#[inline]
+fn is_lazy(e: u64) -> bool { e & PTE_PRESENT == 0 && e & PTE_LAZY != 0 }
+
+#[inline]
+fn lazy_entry(write: bool, exec: bool, none: bool) -> u64 {
+    PTE_LAZY | PTE_USER
+        | if write { PTE_WRITABLE } else { 0 }
+        | if exec { 0 } else { PTE_NX }
+        | if none { PTE_LAZY_NONE } else { 0 }
+}
+
+/// The leaf slot for `vaddr`, creating the page tables above it. Called with `MEMORY_MANAGER` held.
+/// New tables are PRESENT|WRITABLE|USER (the leaf decides what the page allows, as with `map_to`).
+/// A kernel-only or huge entry on the way down means the range overlaps something that is not
+/// user memory, and is refused.
+unsafe fn ensure_slot(system: &mut MemorySystem, cr3: u64, vaddr: u64) -> Result<*mut u64, ReserveError> {
+    let off = PHYS_MEM_OFFSET;
+    let mut table = (cr3 + off) as *mut u64;
+    for level in (1..=3).rev() {
+        let slot = table.add(((vaddr >> (12 + 9 * level)) & 0x1FF) as usize);
+        let mut e = *slot;
+        if e & PTE_PRESENT == 0 {
+            let f = system.frame_allocator.allocate_frame().ok_or(ReserveError::NoMemory)?;
+            let phys = f.start_address().as_u64();
+            core::ptr::write_bytes((phys + off) as *mut u8, 0, 4096);
+            e = phys | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+            *slot = e;
+        } else {
+            if e & PTE_USER == 0 || (level <= 2 && e & PTE_HUGE != 0) { return Err(ReserveError::Occupied); }
+            // A table first created for a read-only page: the leaf, not the table, decides.
+            if e & PTE_WRITABLE == 0 { e |= PTE_WRITABLE; *slot = e; }
+        }
+        table = ((e & PHYS_MASK) + off) as *mut u64;
+    }
+    Ok(table.add(((vaddr >> 12) & 0x1FF) as usize))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReserveError {
+    /// Part of the range is already mapped or reserved (or is not user memory at all).
+    Occupied,
+    /// No frame for a page table.
+    NoMemory,
+}
+
+/// Reserve `num_pages` of anonymous, zero-filled memory at `start` in the CURRENT address space.
+/// Nothing is allocated except page tables; each page gets a frame on first touch.
+///
+/// The whole range must be free: one present or reserved page makes it `Occupied` and nothing is
+/// changed. (MAP_FIXED callers unmap first.) Checked and written under one hold of
+/// `MEMORY_MANAGER`, so two threads hinting at the same range cannot both get it.
+pub fn reserve_user_pages(start: u64, num_pages: usize, write: bool, exec: bool, none: bool) -> Result<(), ReserveError> {
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let mut lock = MEMORY_MANAGER.lock();
+    let system = lock.as_mut().ok_or(ReserveError::NoMemory)?;
+    unsafe {
+        for i in 0..num_pages {
+            if let Some(slot) = pte_slot(cr3, start + (i as u64) * 4096) {
+                if *slot != 0 { return Err(ReserveError::Occupied); }
+            }
+        }
+        let entry = lazy_entry(write, exec, none);
+        for i in 0..num_pages {
+            match ensure_slot(system, cr3, start + (i as u64) * 4096) {
+                Ok(slot) => *slot = entry,
+                Err(e) => {
+                    // Undo, so a failed mmap leaves no half-reservation behind. (Tables stay: they
+                    // are freed with the address space, like any empty table.)
+                    for j in 0..i {
+                        if let Some(slot) = pte_slot(cr3, start + (j as u64) * 4096) { *slot = 0; }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What `populate_lazy` found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LazyFault {
+    /// A reserved page: it now has a zeroed frame.
+    Populated,
+    /// Already present (another thread or core populated it first): just retry.
+    Present,
+    /// Not a reserved page, a PROT_NONE one, or no memory: a genuine fault.
+    NotLazy,
+}
+
+/// Give the reserved page at `vaddr` in `cr3` its frame. Safe to race: the check and the install
+/// happen under `MEMORY_MANAGER`. No TLB flush is needed — a non-present entry is never cached.
+pub fn populate_lazy(cr3: u64, vaddr: u64) -> LazyFault {
+    let page = vaddr & !0xFFF;
+    if page >= crate::uaccess::USER_TOP { return LazyFault::NotLazy; }
+    let mut lock = lock_mm_watchdog(MM_SITE_ALLOC_FRAME);
+    let system = match lock.as_mut() { Some(s) => s, None => return LazyFault::NotLazy };
+    unsafe {
+        let slot = match pte_slot(cr3, page) { Some(s) => s, None => return LazyFault::NotLazy };
+        let e = *slot;
+        if e & PTE_PRESENT != 0 { return LazyFault::Present; }
+        if !is_lazy(e) || e & PTE_LAZY_NONE != 0 { return LazyFault::NotLazy; }
+        let f = match system.frame_allocator.allocate_frame() { Some(f) => f, None => return LazyFault::NotLazy };
+        let phys = f.start_address().as_u64();
+        core::ptr::write_bytes((phys + PHYS_MEM_OFFSET) as *mut u8, 0, 4096);
+        *slot = phys | PTE_PRESENT | PTE_USER | (e & (PTE_WRITABLE | PTE_NX));
+    }
+    LAZY_POPULATED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    LazyFault::Populated
+}
+
+/// Pages given a frame on first touch, since boot (shown by `sched`-style diagnostics).
+pub static LAZY_POPULATED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Is `vaddr` actually backed by a present page in the current address space?
 ///
 /// `is_valid_user_ptr` only RANGE-checks — it cannot tell a mapped page from an unmapped one, and a
 /// kernel-mode write to an unmapped user address panics the whole MACHINE rather than killing the
 /// process. Anywhere the kernel writes to a user address it was merely *told* about, rather than one
 /// it just mapped itself, needs this as well as the range check.
+///
+/// K1: a reserved (lazy) page is populated here and answers true — it IS the caller's memory, it
+/// just had not been touched yet.
 pub unsafe fn user_addr_mapped(vaddr: u64) -> bool {
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
-    pte_for(cr3, vaddr).is_some()
+    if pte_for(cr3, vaddr).is_some() { return true; }
+    populate_lazy(cr3, vaddr) == LazyFault::Populated
 }
 
 /// Is `vaddr` mapped in the CURRENT address space as a USER + WRITABLE 4 KiB page — i.e. a page
@@ -605,12 +770,23 @@ pub unsafe fn protect_user_range(
     num_pages: usize,
     write: bool,
     exec: bool,
+    none: bool,
 ) -> Result<(), &'static str> {
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
 
+    // K1: a reserved (lazy) page is mapped as far as mprotect is concerned. PROT_NONE is honoured
+    // for those — it is how allocators reserve address space — but NOT for committed pages, where
+    // it would mean clearing PRESENT on a page that owns a frame, which every frame-counting walker
+    // would then mistake for an unmapped slot. Refused (EINVAL) rather than half-done.
     for i in 0..num_pages {
-        if pte_for(cr3, start + (i as u64) * 4096).is_none() {
-            return Err("unmapped page in range");
+        let v = start + (i as u64) * 4096;
+        if pte_for(cr3, v).is_some() {
+            if none { return Err("PROT_NONE on committed pages"); }
+            continue;
+        }
+        match pte_slot(cr3, v) {
+            Some(s) if is_lazy(*s) => {}
+            _ => return Err("unmapped page in range"),
         }
     }
 
@@ -619,6 +795,13 @@ pub unsafe fn protect_user_range(
     let guard = MEMORY_MANAGER.lock();
     for i in 0..num_pages {
         let v = start + (i as u64) * 4096;
+        if let Some(s) = pte_slot(cr3, v) {
+            if is_lazy(*s) {
+                // Not present, so never in any TLB: rewrite in place, nothing to flush.
+                *s = lazy_entry(write, exec, none);
+                continue;
+            }
+        }
         let pte = match pte_for(cr3, v) { Some(p) => p, None => return Err("range changed") };
         let mut e = *pte;
 
@@ -937,7 +1120,12 @@ pub fn clone_user_address_space(parent_cr3: PhysAddr, child_cr3: PhysAddr) -> Re
                     let parent_pt_ptr = ((pml2_entry & PHYS_MASK) + offset) as *mut u64;
                     for i1 in 0..512 {
                         let pt_entry = *parent_pt_ptr.add(i1);
-                        if pt_entry & PTE_PRESENT == 0 { continue; }
+                        if pt_entry & PTE_PRESENT == 0 {
+                            // K1: a reserved, never-touched page. The child gets the same
+                            // reservation; it owns no frame, so there is nothing to share or count.
+                            if is_lazy(pt_entry) { *child_pt_ptr.add(i1) = pt_entry; }
+                            continue;
+                        }
 
                         if is_counted_user_leaf(pt_entry) && pt_entry & PTE_SHARED_RC != 0 {
                             // MAP_SHARED: the child maps the SAME frame, writable as it is. No
@@ -1192,9 +1380,15 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
         if lock.is_none() { return 0; }
         for i in 0..num_pages {
             let vaddr = start_vaddr + (i as u64) * 4096;
-            let pte = match unsafe { pte_for(cr3, vaddr) } { Some(p) => p, None => continue };
+            let pte = match unsafe { pte_slot(cr3, vaddr) } { Some(p) => p, None => continue };
             let entry = unsafe { *pte };
 
+            // K1: a reservation that was never touched: owns no frame and is in no TLB.
+            if is_lazy(entry) {
+                unsafe { *pte = 0; }
+                freed += 1;
+                continue;
+            }
             if entry & 1 == 0 { continue; }        // not present
             if entry & 0x4 == 0 { continue; }      // not USER — not ours to unmap
 
@@ -1235,43 +1429,34 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
 ///   with every mapped page still handled, so a caller that ignores the error loses nothing);
 /// - `PTE_SHARED_RC` (MAP_SHARED) or not a counted user leaf (MMIO, SHM, framebuffer): KEPT —
 ///   discarding a shared mapping re-reads the backing object, it does not zero it;
-/// - WRITABLE and not CoW: exclusively ours by the `protect_user_range` invariant, so zeroed in
-///   place through the physical map (no user-address write, so no fault under the lock);
-/// - anything else (CoW, or read-only and possibly shared after fork): REPLACED by a fresh zeroed
-///   frame. Zeroing it in place would wipe the other process's copy. A CoW page's replacement is
-///   exclusive, so it becomes plainly writable. The old frames lose one reference each, only after
-///   the TLB shootdown, exactly as `unmap_user_pages` does.
+/// - reserved and never touched (K1): already zero, nothing to do;
+/// - any other private page (owned, CoW, read-only after fork): turned BACK INTO A RESERVATION
+///   with the same permissions (a CoW page's reservation is plainly writable: its next frame will
+///   be exclusive). Its frame loses one reference, only after the TLB shootdown, exactly as
+///   `unmap_user_pages` does — so another process's CoW copy is untouched, and an exclusive frame
+///   is actually FREED. The next touch gets a fresh zeroed page.
 ///
-/// Nyx has no demand paging, so this zeroes rather than frees: the memory stays committed.
+/// Before K1 Nyx had no demand paging, so this zeroed pages in place and the memory stayed
+/// committed — a decommit that decommitted nothing.
 pub fn discard_user_range(start: u64, num_pages: usize) -> Result<(), &'static str> {
     let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
     let mut hole = false;
     let mut replaced: alloc::vec::Vec<(u64, bool)> = alloc::vec::Vec::new();
     {
-        let mut lock = MEMORY_MANAGER.lock();
-        let system = lock.as_mut().ok_or("Memory System not initialized")?;
-        let offset = unsafe { PHYS_MEM_OFFSET };
+        let lock = MEMORY_MANAGER.lock();
+        if lock.is_none() { return Err("Memory System not initialized"); }
         for i in 0..num_pages {
             let v = start + (i as u64) * 4096;
-            let pte = match unsafe { pte_for(cr3, v) } { Some(p) => p, None => { hole = true; continue; } };
+            let pte = match unsafe { pte_slot(cr3, v) } { Some(p) => p, None => { hole = true; continue; } };
             let e = unsafe { *pte };
+            if is_lazy(e) { continue; }
+            if e & PTE_PRESENT == 0 { hole = true; continue; }
             if e & 0x4 == 0 { hole = true; continue; } // not USER: not the caller's memory
             if !is_counted_user_leaf(e) || e & PTE_SHARED_RC != 0 { continue; }
-            if e & PTE_WRITABLE != 0 && e & PTE_COW == 0 {
-                unsafe { core::ptr::write_bytes(((e & PHYS_MASK) + offset) as *mut u8, 0, 4096); }
-                continue;
-            }
-            let frame = match system.frame_allocator.allocate_frame() {
-                Some(f) => f,
-                None => return Err("out of physical memory"),
-            };
-            let phys = frame.start_address().as_u64();
-            unsafe { core::ptr::write_bytes((phys + offset) as *mut u8, 0, 4096); }
-            let mut ne = (e & !PHYS_MASK) | phys;
-            if e & PTE_COW != 0 { ne = (ne & !PTE_COW) | PTE_WRITABLE; }
+            let writable = e & (PTE_WRITABLE | PTE_COW) != 0;
             replaced.push((e & PHYS_MASK, e & PTE_COW != 0));
             unsafe {
-                *pte = ne;
+                *pte = lazy_entry(writable, e & PTE_NX == 0, false);
                 core::arch::asm!("invlpg [{}]", in(reg) v, options(nostack, preserves_flags));
             }
         }
