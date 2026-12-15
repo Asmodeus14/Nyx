@@ -263,13 +263,13 @@ install_icon nyx         WindowServer
 mkdir -p build_initrd/etc/ssl/certs
 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then cp /etc/ssl/certs/ca-certificates.crt build_initrd/etc/ssl/certs/; fi
 
-# Ladybird dependency probe deps2 + ICU's data file: ~46 MB, so OPT-IN. The initrd is
-# include_bytes!'d into the kernel image (and re-extracted to the NVMe every boot), and an image that
-# suddenly doubles is exactly the size jump the "boot loader config section not found" history
-# warns about. NYX_LADYBIRD_DEPS=1 ./Build.sh for QEMU runs; `probes` skips deps2 when absent.
-# deps3 (skia, SDL3, dav1d/libavif, libjxl; ~15 MB) rides along under the same switch.
+# The Ladybird payload: ICU's data file (one shared copy for every process), the deps2/deps3
+# probes and Ladybird's own tests — and, as the port grows, Ladybird itself. ON BY DEFAULT
+# (decided 2026-12-15: an OS ships a browser, so a large image is accepted). The initrd is
+# include_bytes!'d into the kernel image and re-extracted to the NVMe each boot, so this makes the
+# image ~100 MB+. NYX_LADYBIRD_DEPS=0 ./Build.sh builds the small image; `probes` then skips them.
 rm -rf build_initrd/share build_initrd/apps/HelloC.nyx/deps2 build_initrd/apps/HelloC.nyx/deps3
-if [ "${NYX_LADYBIRD_DEPS:-0}" = 1 ]; then
+if [ "${NYX_LADYBIRD_DEPS:-1}" = 1 ]; then
   if bash ports/ladybird/toolchain/test/deps2.sh build_initrd/apps/HelloC.nyx/deps2 \
      && "$HOME/nyx-toolchain/bin/nyx-strip" build_initrd/apps/HelloC.nyx/deps2 \
      && mkdir -p build_initrd/share/icu && cp "$HOME/dl/icu/icudt78l.dat" build_initrd/share/icu/; then

@@ -33,7 +33,7 @@ pub const ALL: &[&str] = &[
 ];
 
 /// Probes only some images carry. Absent from a run of `probes` is a SKIP, not a failure: these
-/// are only in images built with NYX_LADYBIRD_DEPS=1 (deps2 alone needs ~46 MB of ICU data).
+/// are absent from images built with NYX_LADYBIRD_DEPS=0 (the small image, without the Ladybird payload).
 pub const OPTIONAL: &[&str] = &[
     "deps2", "deps3", "TestString", "TestHashMap", "TestFormat", "TestJSON", "TestLibCoreEventLoop",
     "TestLibCoreDeferredInvoke", "TestLibCorePromise", "TestLibCoreAnonymousBuffer",
