@@ -1,0 +1,28 @@
+From 7b1ddd48299f2581c3ba8c0feef1004a8f0b82a6 Mon Sep 17 00:00:00 2001
+From: nyx <nyx@localhost>
+Date: Tue, 15 Dec 2026 14:17:56 +0000
+Subject: [PATCH] Nyx: test-web skips a fixture that cannot start (no python3)
+
+---
+ Tests/LibWeb/test-web/Application.cpp | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/Tests/LibWeb/test-web/Application.cpp b/Tests/LibWeb/test-web/Application.cpp
+index 958619aa..d6f8970c 100644
+--- a/Tests/LibWeb/test-web/Application.cpp
++++ b/Tests/LibWeb/test-web/Application.cpp
+@@ -114,8 +114,10 @@ ErrorOr<void> Application::launch_test_fixtures()
+     // FIXME: Add option to only run specific fixtures from command line by name
+     //        And an option to not run any fixtures at all
+     for (auto const& fixture : Fixture::all()) {
++        // Nyx: a fixture that cannot start (no python3 on this system) is skipped, not fatal.
++        // Only the tests that talk to it fail; every other test still runs.
+         if (auto result = fixture->setup(web_content_options()); result.is_error())
+-            return result;
++            warnln("test-web: a test fixture could not start and is skipped: {}", result.error());
+     }
+ 
+     return {};
+-- 
+2.43.0
+

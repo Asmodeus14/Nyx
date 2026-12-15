@@ -262,6 +262,9 @@ fn spawn(name: &str) -> Result<Running, String> {
         return Err("pipe() failed".into());
     }
     let (rd, wr) = (fds[0] as i64, fds[1] as i64);
+    // The terminal drains this from its frame loop, so the read end must never block. Pipe reads
+    // block by default since K5 (as POSIX says); ask for O_NONBLOCK explicitly.
+    syscall(72, rd as u64, 4 /* F_SETFL */, 0x800 /* O_NONBLOCK */, 0, 0, 0);
     let pid = sys_fork();
     if pid == 0 {
         // The child: nothing here may allocate or touch the terminal's state — raw syscalls only.
@@ -312,14 +315,29 @@ fn summary_line(text: &str) -> Option<&str> {
                 // Ladybird's LibTest: "All 7 tests passed." / "Out of 7 tests, 5 passed and 2 failed."
                 || (l.starts_with("All ") && l.contains(" tests passed"))
                 || (l.starts_with("Out of ") && l.contains(" failed"))
+                // Ladybird's test-web: "Pass: 1, Fail: 0, Skipped: 0, Timeout: 0, Crashed: 0"
+                || (l.starts_with("Pass: ") && l.contains(", Fail: "))
         })
+}
+
+/// test-web's summary passes when at least one test passed and nothing failed, timed out or
+/// crashed. (Pass: 0 is not a pass: it means the filter matched nothing.)
+fn test_web_ok(s: &str) -> bool {
+    if !s.starts_with("Pass: ") { return false; }
+    let field = |name: &str| -> Option<u64> {
+        let i = s.find(name)? + name.len();
+        s[i..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    };
+    matches!(field("Pass: "), Some(n) if n > 0)
+        && field("Fail: ") == Some(0) && field("Timeout: ") == Some(0) && field("Crashed: ") == Some(0)
 }
 
 fn judge(text: &str, exited: Option<i64>) -> Verdict {
     let Some(code) = exited else { return Verdict::Hung };
     let fails = text.lines().any(is_fail_line);
     let summary_ok = summary_line(text)
-        .map(|s| s.contains("ALL PASSED") || s.contains("fail=0 ") || (s.starts_with("All ") && s.contains(" tests passed")))
+        .map(|s| s.contains("ALL PASSED") || s.contains("fail=0 ") || (s.starts_with("All ") && s.contains(" tests passed"))
+            || test_web_ok(s))
         .unwrap_or(false);
     // A probe that died before printing its summary has not passed, whatever its exit code says.
     if (code == 0 || code == -1) && !fails && summary_ok {

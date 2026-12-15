@@ -34,7 +34,7 @@ NYX_BASE=0x40000000
 # Stale artifacts are worse than missing ones: a variant that fails to build would otherwise be
 # shipped as whatever the previous run left behind, and get tested under the wrong name.
 rm -f "$OUT/hello" "$OUT/hello_lo" "$OUT/bare" "$OUT/smoke" "$OUT/cpptest" "$OUT/cxxtest" \
-      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe" "$OUT/nyxtc" "$OUT/rustffi" "$OUT/deps1" "$OUT/lazyprobe"
+      "$OUT/eventloop" "$OUT/ladyprep" "$OUT/execprobe" "$OUT/fdpass" "$OUT/shmprobe" "$OUT/threadgrp" "$OUT/fdshare" "$OUT/udpprobe" "$OUT/sysprobe" "$OUT/nyxtc" "$OUT/rustffi" "$OUT/deps1" "$OUT/lazyprobe" "$OUT/lbweb"
 
 build_musl() {  # $1 = output name, $2 = source file, $3... = extra linker flags
   local out="$1" src="$2"; shift 2
@@ -182,9 +182,12 @@ if [ -x "$HOME/nyx-toolchain/bin/nyx-clang++" ]; then
   if [ -f "$HOME/vcpkg/installed/x64-nyx-musl-static/lib/libmimalloc.a" ]; then
     bash "$ROOT/ports/ladybird/toolchain/test/deps1.sh" "$OUT/deps1" || echo "[helloc] deps1 build FAILED" >&2
   fi
+  # Ladybird's LibWeb test runner, launched with its arguments (Nyx's exec passes none).
+  "$HOME/nyx-toolchain/bin/nyx-clang" -O2 "$ROOT/ports/ladybird/toolchain/test/lbweb.c" -o "$OUT/lbweb" \
+    || echo "[helloc] lbweb build FAILED" >&2
   # Stripped: with debug info deps1 + rustffi alone were 14 MB of the image, which is include_bytes!'d
   # into the kernel (an image that grows past the last size that booted is a known boot risk).
-  for b in nyxtc rustffi deps1; do
+  for b in nyxtc rustffi deps1 lbweb; do
     [ -f "$OUT/$b" ] && "$HOME/nyx-toolchain/bin/nyx-strip" "$OUT/$b"
   done
 else
