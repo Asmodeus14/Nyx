@@ -585,6 +585,25 @@ unsafe fn pte_slot(cr3: u64, vaddr: u64) -> Option<*mut u64> {
     Some(table.add(((vaddr >> 12) & 0x1FF) as usize))
 }
 
+/// When `pte_slot(cr3, vaddr)` is None: the size of the aligned region around `vaddr` that is
+/// equally absent (2 MiB, 1 GiB or 512 GiB: the span of the missing table entry), so a walk over a
+/// huge sparse range skips it in one step. A 4 TiB PROT_NONE cage (LibGC) unmapped page by page
+/// was a billion page-table walks with MEMORY_MANAGER held. Huge leaves are skipped the same way
+/// (never user-owned here).
+unsafe fn absent_span(cr3: u64, vaddr: u64) -> u64 {
+    let offset = PHYS_MEM_OFFSET;
+    let mut table = (cr3 + offset) as *mut u64;
+    for level in (1..=3).rev() {
+        let idx = ((vaddr >> (12 + 9 * level)) & 0x1FF) as usize;
+        let e = *table.add(idx);
+        let span = 1u64 << (12 + 9 * level);
+        if e & 1 == 0 { return span; }
+        if level <= 2 && (e & (1 << 7)) != 0 { return span; }
+        table = ((e & 0x000FFFFF_FFFFF000) + offset) as *mut u64;
+    }
+    4096
+}
+
 // ── Demand paging (K1) ─────────────────────────────────────────────────────────────────────────
 //
 // An anonymous mmap RESERVES address space; a frame is allocated the first time a page is touched.
@@ -1378,9 +1397,20 @@ pub fn unmap_user_pages(start_vaddr: u64, num_pages: usize) -> usize {
     {
         let lock = MEMORY_MANAGER.lock();
         if lock.is_none() { return 0; }
-        for i in 0..num_pages {
+        let mut i = 0usize;
+        while i < num_pages {
             let vaddr = start_vaddr + (i as u64) * 4096;
-            let pte = match unsafe { pte_slot(cr3, vaddr) } { Some(p) => p, None => continue };
+            i += 1;
+            let pte = match unsafe { pte_slot(cr3, vaddr) } {
+                Some(p) => p,
+                None => {
+                    // Jump to the end of the absent region (sparse reservations, see absent_span).
+                    let span = unsafe { absent_span(cr3, vaddr) };
+                    let next = (vaddr & !(span - 1)) + span;
+                    i = core::cmp::max(i, ((next - start_vaddr) / 4096) as usize);
+                    continue;
+                }
+            };
             let entry = unsafe { *pte };
 
             // K1: a reservation that was never touched: owns no frame and is in no TLB.

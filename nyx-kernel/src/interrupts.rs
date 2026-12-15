@@ -1398,6 +1398,9 @@ fn terminate_current_user_process() -> ! {
             // the kill path has always reported (tests/boundary relies on it).
             start_group_exit(tgid, dying_pid, 0);
             post_parent_death_signals(dying_pid);
+            // A fault kill is a failure: dump what the process last said on stderr (a VERIFY
+            // message precedes every Ladybird ak_trap #UD). 134 = 128 + SIGABRT, for the log only.
+            stderr_tail_finish(tgid, 134);
             let task = &mut percpu.scheduler.tasks[curr_idx];
             // Collect first, free once the borrow of `task` has ended (see destroy_socket). Only the
             // last thread holding the shared table closes anything (see release_fd_table).
@@ -2331,6 +2334,25 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // (MAX_RESERVE, 4 GiB), not RAM. It was 32 MiB, which failed every allocator that
             // reserves an arena up front (mimalloc asks for 1 GiB). File mappings are still
             // copied in eagerly, so they keep the old 32 MiB bound.
+            // ★ A huge PROT_NONE reservation is ADDRESS SPACE ONLY: claimed from the cursor, no
+            // page-table entries at all. LibGC reserves a 4 TiB cage up front and commits pieces of
+            // it with mmap(MAP_FIXED, RW); a marker PTE per reserved page (K1) would need 8 GB of
+            // page tables, so it was ENOMEM and WebContent aborted in VM::VM ("mmap: Out of
+            // memory"). Nothing is lost by having no PTEs: an access faults like any unmapped page
+            // (the right answer for PROT_NONE), MAP_FIXED commits inside it take the normal path,
+            // and unmap_user_pages skips the empty tables in big steps.
+            const SPARSE_MAX: u64 = 1 << 46; // 64 TiB; user space is 128 TiB
+            if fd == -1 && arg3 & 0x7 == 0 && arg4 & (0x10 | 0x10_0000) == 0
+                && size as u64 > crate::memory::MAX_RESERVE
+            {
+                if size as u64 > SPARSE_MAX { frame.rax = ENOMEM as u64; return; }
+                let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+                if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
+                let len = ((size as u64) + 0xFFF) & !0xFFF;
+                let at = percpu.scheduler.tasks[curr_idx].mmap_bump.claim(len, 0x1000);
+                frame.rax = if at.checked_add(len).map_or(false, |e| e <= crate::uaccess::USER_TOP) { at } else { ENOMEM as u64 };
+                return;
+            }
             let cap = if fd == -1 { crate::memory::MAX_RESERVE as usize } else { 0x200_0000 };
             if size == 0 || size > cap { frame.rax = ENOMEM as u64; return; }
             let num_pages = (size + 0xFFF) / 0x1000;
@@ -2658,6 +2680,53 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
             let task = &mut percpu.scheduler.tasks[curr_idx];
             
+            // K5: the descriptor-level ioctls Linux accepts on ANY fd. Ladybird's
+            // Core::Socket::set_blocking uses FIONBIO, not fcntl: on the socketpair to a freshly
+            // spawned helper it got ENOTTY here, and test-web reported "Could not launch
+            // RequestServer" while the helper was still loading.
+            const FIONBIO: u64 = 0x5421;
+            const FIONCLEX: u64 = 0x5450;
+            const FIOCLEX: u64 = 0x5451;
+            const FIONREAD: u64 = 0x541B;
+            // FIONREAD: bytes readable right now (LibCore Socket::pending_bytes).
+            if arg1 < FD_MAX as u64 && arg2 == FIONREAD {
+                let n: i32 = match fd_snapshot(task, arg1 as usize) {
+                    Some(FileDescriptor::UnixStream { rx, .. }) => rx.lock().bytes.len() as i32,
+                    Some(FileDescriptor::PipeRead(q)) => q.lock().len() as i32,
+                    Some(FileDescriptor::EventFd(ev)) => if *ev.count.lock() > 0 { 8 } else { 0 },
+                    Some(FileDescriptor::Socket(m)) => {
+                        let (kind, stack, gen) = { let s = m.lock(); (s.kind.clone(), s.stack, s.gen) };
+                        match kind {
+                            SocketKind::Tcp(h) => crate::drivers::net::with_sockets(stack, gen, |set| {
+                                set.get_mut::<smoltcp::socket::tcp::Socket>(h).recv_queue() as i32
+                            }).unwrap_or(0),
+                            SocketKind::Udp(h) => crate::drivers::net::with_sockets(stack, gen, |set| {
+                                set.get_mut::<smoltcp::socket::udp::Socket>(h).peek().map(|(d, _)| d.len() as i32).unwrap_or(0)
+                            }).unwrap_or(0),
+                        }
+                    }
+                    Some(_) => { frame.rax = (-25isize) as u64; return; } // ENOTTY
+                    None => { frame.rax = EBADF as u64; return; }
+                };
+                frame.rax = if crate::uaccess::write_user(arg3, &n) { 0 } else { EFAULT as u64 };
+                return;
+            }
+            if arg1 < FD_MAX as u64 && matches!(arg2, FIONBIO | FIONCLEX | FIOCLEX) {
+                let fd = arg1 as usize;
+                let snap = fd_snapshot(task, fd);
+                if snap.is_none() { frame.rax = EBADF as u64; return; }
+                match arg2 {
+                    FIONBIO => {
+                        let on = match crate::uaccess::read_user::<i32>(arg3) { Some(v) => v != 0, None => { frame.rax = EFAULT as u64; return; } };
+                        if let Some(FileDescriptor::Socket(m)) = &snap { m.lock().non_blocking = on; }
+                        task.fd_table.lock().set_nonblock(fd, on);
+                    }
+                    FIOCLEX => task.fd_table.lock().set_cloexec(fd, true),
+                    _ => task.fd_table.lock().set_cloexec(fd, false),
+                }
+                frame.rax = 0;
+                return;
+            }
             if arg1 < FD_MAX as u64 {
                 let ioctl_file = match fd_snapshot(task, arg1 as usize) {
                     Some(FileDescriptor::File(f)) => Some(f),
@@ -2882,16 +2951,20 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             });
             t.set_cloexec(fd0 as usize, cloexec);
             t.set_cloexec(fd1 as usize, cloexec);
+            t.set_nonblock(fd0 as usize, arg2 & SOCK_NONBLOCK != 0);
+            t.set_nonblock(fd1 as usize, arg2 & SOCK_NONBLOCK != 0);
             drop(t);
             unsafe { *sv.add(0) = fd0; *sv.add(1) = fd1; }
             frame.rax = 0;
         },
 
         22 | 293 => { // SYS_PIPE / SYS_PIPE2
-            // pipe2's O_CLOEXEC is honoured (see `Process::cloexec`). O_NONBLOCK is accepted and
-            // ignored: pipes are already non-blocking on the read side.
+            // pipe2's O_CLOEXEC and O_NONBLOCK are honoured (K5: without O_NONBLOCK a read of an
+            // empty pipe now blocks, as POSIX says).
             const O_CLOEXEC: u64 = 0x80000;
+            const O_NONBLOCK_P: u64 = 0x800;
             let cloexec = id == 293 && arg2 & O_CLOEXEC != 0;
+            let nonblock = id == 293 && arg2 & O_NONBLOCK_P != 0;
             let fd_array_ptr = arg1 as *mut i32;
             if !is_valid_user_ptr(fd_array_ptr as *const u8, 8) { frame.rax = EFAULT as u64; return; }
             
@@ -2917,6 +2990,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 t[write_fd as usize] = Some(crate::scheduler::FileDescriptor::PipeWrite(pipe));
                 t.set_cloexec(read_fd as usize, cloexec);
                 t.set_cloexec(write_fd as usize, cloexec);
+                t.set_nonblock(read_fd as usize, nonblock);
+                t.set_nonblock(write_fd as usize, nonblock);
                 drop(t);
                 unsafe {
                     *fd_array_ptr.add(0) = read_fd;
@@ -3065,11 +3140,22 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     frame.rax = 0;
                     return;
                 }
-                Some(_) => {
+                Some(other) => {
                     // A pipe or socket has no path. Report a plausible fstat rather than an error —
                     // libcs call fstat on every descriptor to size their I/O buffers, and failing
                     // here breaks stdio on a pipe.
-                    let st = crate::vfs::FileStat { mode: 0o010000 | 0o600, ..Default::default() };
+                    //
+                    // The FILE TYPE must be right, though: everything used to be a FIFO, and
+                    // Ladybird's helpers check S_ISSOCK on the socket they are handed
+                    // (SystemServerTakeover: "The fd ... is not a socket" — RequestServer exited 1).
+                    const S_IFSOCK: u32 = 0o140000;
+                    const S_IFIFO: u32 = 0o010000;
+                    let kind = match other {
+                        FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. } => S_IFSOCK,
+                        FileDescriptor::EventFd(_) => 0, // Linux: an anon inode, no type bits
+                        _ => S_IFIFO,
+                    };
+                    let st = crate::vfs::FileStat { mode: kind | 0o600, ..Default::default() };
                     unsafe { write_stat(buf, &st) };
                     frame.rax = 0;
                     return;
@@ -3248,11 +3334,26 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     task.fd_table.lock().set_cloexec(fd, arg3 & FD_CLOEXEC != 0);
                     frame.rax = 0;
                 }
-                // No per-descriptor status flags are stored (O_NONBLOCK lives on the socket
-                // itself). Report the cleared state and accept the setter, so a libc's start-up
-                // sequence completes.
-                F_GETFL => frame.rax = 0,
-                F_SETFL => frame.rax = 0,
+                // K5: O_NONBLOCK is the one status flag that changes behaviour here. Pipes,
+                // socketpairs and eventfds keep it in the table (FdTable::nonblock); TCP/UDP sockets
+                // keep it on the socket. Every other flag is accepted and not stored.
+                F_GETFL => {
+                    const O_NONBLOCK: u64 = 0x800;
+                    let nb = match fd_snapshot(task, fd) {
+                        Some(FileDescriptor::Socket(m)) => m.lock().non_blocking,
+                        _ => task.fd_table.lock().is_nonblock(fd),
+                    };
+                    frame.rax = if nb { O_NONBLOCK } else { 0 };
+                }
+                F_SETFL => {
+                    const O_NONBLOCK: u64 = 0x800;
+                    let on = arg3 & O_NONBLOCK != 0;
+                    if let Some(FileDescriptor::Socket(m)) = fd_snapshot(task, fd) {
+                        m.lock().non_blocking = on;
+                    }
+                    task.fd_table.lock().set_nonblock(fd, on);
+                    frame.rax = 0;
+                }
                 // F_ADD_SEALS / F_GET_SEALS: only a memfd carries seals. Ladybird seals every shared
                 // buffer against SHRINK|GROW before trusting its size (AnonymousBuffer::snapshot).
                 1033 | 1034 => match &fd_snapshot(task, fd) {
@@ -3500,7 +3601,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 exe
             } else {
                 match crate::vfs::VFS.stat(&path) {
-                    None => { frame.rax = ENOENT as u64; return; }
+                    None => {
+                        // realpath(3) in musl is readlink on every prefix: this line names the one
+                        // component a failing realpath could not find.
+                        static RL_ENOENT_LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                        if RL_ENOENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+                            crate::serial_println!("[READLINK] ENOENT {} (raw {})", path, raw);
+                        }
+                        frame.rax = ENOENT as u64; return;
+                    }
                     Some(st) if !st.is_symlink() => { frame.rax = EINVAL as u64; return; }
                     Some(_) => match crate::vfs::VFS.readlink(&path) {
                         Some(t) => t,
@@ -3568,6 +3677,26 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // wants a new address space, which is fork's job — and quietly giving it a thread
             // that shares memory instead would corrupt whatever it did next. ENOSYS is the honest
             // answer; musl's pthread_create always sets both.
+            // K5: musl's posix_spawn — clone(CLONE_VM|CLONE_VFORK|SIGCHLD, child_stack): a new
+            // process that runs a small function on `child_stack` and then execs. Given the
+            // copy-on-write semantics of fork instead of a shared address space, it behaves the
+            // same: musl reports the child's exec failure through a pipe, never through shared
+            // memory. So it IS fork, with the child returning onto `child_stack`. ★ Found by the
+            // first Ladybird run on Nyx: test-web's fixtures are started with posix_spawnp, which
+            // failed with ENOSYS here.
+            const CLONE_VFORK: u64 = 0x4000;
+            if flags & CLONE_THREAD == 0 && flags & CLONE_VM != 0 && flags & CLONE_VFORK != 0 {
+                if child_stack == 0 || !is_valid_user_ptr(child_stack as *const u8, 8) {
+                    frame.rax = EFAULT as u64;
+                    return;
+                }
+                let saved_rsp = frame.user_rsp;
+                frame.user_rsp = child_stack; // the child's return frame is built from this
+                frame.rax = 57;
+                syscall_dispatch_inner(frame); // fork: sets frame.rax = child pid (parent side)
+                frame.user_rsp = saved_rsp;    // the parent returns on its own stack
+                return;
+            }
             if flags & CLONE_VM == 0 || flags & CLONE_THREAD == 0 {
                 crate::serial_println!("[56] clone: only CLONE_VM|CLONE_THREAD supported (flags={:#x})", flags);
                 frame.rax = ENOSYS as u64;
@@ -3986,18 +4115,28 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             crate::serial_println!("[EXEC] reading \"{}\"", path_str);
             crate::serial::bc(" read>");
             crate::postmortem::mark(crate::postmortem::PM_READ_ENTER);
-            let read = crate::vfs::VFS.read_file_alloc(&path_str);
+            // Large executables (Ladybird's helpers, ~115 MB) are NOT read whole into the kernel
+            // heap: only their head is read and validated, and segments are copied from the file
+            // (process::read_exec_head / ElfSource::File). Reading one whole panicked the kernel.
+            let read = crate::process::read_exec_head(&path_str);
             crate::serial::bc("<read ");
             crate::postmortem::mark(crate::postmortem::PM_READ_DONE);
-            crate::serial_println!("[EXEC] read returned {} bytes",
-                read.as_ref().map(|d| d.len()).unwrap_or(0) as u32);
-            if let Some(elf_data) = read {
+            crate::serial_println!("[EXEC] read returned {} bytes{}",
+                read.as_ref().map(|d| d.0.len()).unwrap_or(0) as u32,
+                if read.as_ref().map_or(false, |d| d.2) { " (head only: streaming a large file)" } else { "" });
+            if let Some((elf_data, file_len, streamed)) = read {
+                let exec_file = crate::vfs::OpenFile::new(path_str.clone());
                 // M1-T7: PARSE BEFORE TEARDOWN. The whole image is validated (libs/elfload) while
                 // the caller's address space is still intact. A malformed file is ENOEXEC back to
                 // a LIVE caller. Before, the address space was shredded first, so any bad binary
                 // killed whoever exec'd it (case B11). After a successful parse, the only failure
                 // left is running out of memory while mapping.
-                let image = match crate::process::parse_elf(&elf_data) {
+                let parsed = if streamed {
+                    crate::process::parse_elf_prefix(&elf_data, file_len)
+                } else {
+                    crate::process::parse_elf(&elf_data)
+                };
+                let image = match parsed {
                     Ok(img) => img,
                     Err(why) => {
                         crate::serial_println!("[EXEC] refused (caller intact): {}: {}", path_str, why);
@@ -4058,7 +4197,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 
                 // 5. Load the new ELF
-                if let Ok(loaded) = crate::process::load_parsed(&elf_data, &image) {
+                let src = if streamed {
+                    crate::process::ElfSource::File(&exec_file)
+                } else {
+                    crate::process::ElfSource::Bytes(&elf_data)
+                };
+                if let Ok(loaded) = crate::process::load_parsed(src, &image) {
                     let entry_point = loaded.entry;
                     let stack_base = 0x7FFF_0000_0000;
                     let stack_pages = 32;
@@ -4143,6 +4287,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let my_cr3 = task.cr3;
             let my_pid = task.pid;
             crate::serial_println!("[PID {}] Exited (Code: {})", my_pid, exit_code);
+            if my_pid == my_tgid { stderr_tail_finish(my_tgid, exit_code); }
             task.exit_code = exit_code; // B1: retained for the parent's wait4 before reaping.
 
             // 1. Safe FD Teardown using Arc Reference Counting.
@@ -4361,11 +4506,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // /tmp and /mnt/nvme are mounted), and with no resolv.conf musl's resolver asks
             // 127.0.0.1 — there is no loopback, so every getaddrinfo (curl's, Ladybird's) failed.
             // The kernel's own DNS already uses the lease's server; this hands C programs the same.
-            if path == "/etc/resolv.conf" {
+            if let Some(text) = synthetic_file_text(&path) {
                 if arg3 & 0b11 != 0 { frame.rax = EACCES as u64; return; } // read-only
                 let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                 if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
-                let text = resolv_conf_text();
                 let m = crate::scheduler::MemFd::new(false);
                 let _ = m.inner.lock().write_at(0, text.as_bytes());
                 let mut t = percpu.scheduler.tasks[curr_idx].fd_table.lock();
@@ -4419,7 +4563,16 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     drop(t);
                     frame.rax = if got < 0 { EMFILE as u64 } else { got as u64 };
                 }
-                None => frame.rax = ENOENT as u64,
+                None => {
+                    // Which file a ported program expected and did not find is the first thing to
+                    // know when one fails with "open: No such file or directory" (Ladybird did).
+                    // Logged to serial and the kernel log, capped so a retry loop cannot flood it.
+                    static ENOENT_LOGGED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+                    if ENOENT_LOGGED.fetch_add(1, Ordering::Relaxed) < 64 {
+                        crate::serial_println!("[OPEN] ENOENT {} (flags {:#x})", path, flags);
+                    }
+                    frame.rax = ENOENT as u64;
+                }
             }
         },
 
@@ -4729,7 +4882,21 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             }
             match target {
                 FileDescriptor::UnixStream { rx, .. } => {
-                    let (data, batch) = rx.lock().pop(capacity);
+                    // K5: without O_NONBLOCK / MSG_DONTWAIT an empty socketpair WAITS for data or
+                    // for the peer to go away (same EOF rule as below: table entry + `target`).
+                    const MSG_DONTWAIT_R: u64 = 0x40;
+                    let blocking = arg3 & MSG_DONTWAIT_R == 0 && read_blocks(fd);
+                    let (data, batch) = loop {
+                        let (data, batch) = rx.lock().pop(capacity);
+                        if !(data.is_empty() && batch.is_none()) { break (data, batch); }
+                        if !blocking || alloc::sync::Arc::strong_count(&rx) <= 2 { break (data, batch); }
+                        if unsafe { signal_would_interrupt() } { frame.rax = EINTR as u64; return; }
+                        unsafe { readiness_yield(); }
+                    };
+                    // A yield may have moved this thread to another core: re-read the per-CPU view
+                    // before touching the task below (descriptor installation).
+                    let percpu = crate::percpu::current();
+                    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                     if data.is_empty() && batch.is_none() {
                         // Same EOF rule as read(): `rx` held by our table and by `target` only
                         // means the peer's end is gone.
@@ -5080,6 +5247,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     };
                     t[slot] = Some(FileDescriptor::EventFd(alloc::sync::Arc::new(ev)));
                     t.set_cloexec(slot, flags & EFD_CLOEXEC != 0);
+                    t.set_nonblock(slot, flags & EFD_NONBLOCK != 0);
                     frame.rax = slot as u64;
                 }
                 None => frame.rax = EMFILE as u64,
@@ -5432,9 +5600,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             match cmd {
                 FUTEX_WAIT => {
                     // Optional relative timeout (timespec at arg4). None => wait indefinitely.
-                    let deadline = if arg4 != 0 && is_valid_user_ptr(arg4 as *const u8, 16) {
-                        let tp = arg4 as *const i64;
-                        let (s, n) = unsafe { (*tp, *tp.add(1)) };
+                    let deadline = if arg4 != 0 {
+                        let (s, n) = match (crate::uaccess::read_user::<i64>(arg4), crate::uaccess::read_user::<i64>(arg4 + 8)) {
+                            (Some(s), Some(n)) => (s, n),
+                            _ => { frame.rax = EFAULT as u64; return; }
+                        };
                         let ms = (s.max(0) as u64) * 1000 + ((n.max(0) as u64) + 999_999) / 1_000_000;
                         Some(crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed) + ms)
                     } else { None };
@@ -5445,7 +5615,16 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         loop {
                             // Durable re-check: the waker stores a new value at *uaddr BEFORE waking.
                             // Reading it each iteration means a lost FUTEX_WAKE cannot hang us forever.
-                            let cur = core::ptr::read_volatile(uaddr as *const u32);
+                            //
+                            // ★ Through uaccess, never a raw load: when a sibling thread kills the
+                            // group, it clears the address space while this thread sleeps here, and
+                            // the wake-up re-read of *uaddr was a KERNEL page fault (Ladybird's
+                            // test-web aborting with helper threads parked in futex_wait). A vanished
+                            // page is now EFAULT, and a pending SIGKILL ends the wait first (below).
+                            let cur = match crate::uaccess::read_user::<u32>(uaddr as u64) {
+                                Some(v) => v,
+                                None => { ret = EFAULT as i64; break; }
+                            };
                             if cur != val { ret = 0; break; }                   // value changed -> woken
                             let now = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
                             if let Some(d) = deadline { if now >= d { ret = -110; break; } } // ETIMEDOUT
@@ -5476,6 +5655,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                             let percpu = crate::percpu::current();
                             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
                             percpu.scheduler.tasks[curr_idx].futex_addr = 0;
+                            // Killed while asleep (group exit): stop before touching user memory.
+                            if percpu.scheduler.tasks[curr_idx].sigpending & SIGKILL_BIT != 0 { ret = EINTR; break; }
                         }
                         x86_64::instructions::interrupts::disable();
                         frame.rax = ret as u64;
@@ -7861,13 +8042,33 @@ fn sys_read_internal(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
     if !crate::uaccess::check(buf_ptr as u64, len, true) { return EFAULT as isize; }
     let n = len.min(UACCESS_BOUNCE_MAX);
     let mut kbuf: alloc::vec::Vec<u8> = alloc::vec![0u8; n];
-    let got = sys_read_kernel(fd, kbuf.as_mut_ptr(), n);
+    // K5: a pipe, socketpair or eventfd without O_NONBLOCK BLOCKS until there is data or EOF.
+    // sys_read_kernel itself never waits (EAGAIN when empty, 0 at EOF); this loop is the wait.
+    let got = loop {
+        let g = sys_read_kernel(fd, kbuf.as_mut_ptr(), n);
+        if g != EAGAIN as isize || !read_blocks(fd) { break g; }
+        if unsafe { signal_would_interrupt() } { break EINTR as isize; }
+        unsafe { readiness_yield(); }
+    };
     if got > 0 {
         if unsafe { crate::uaccess::copy_to_user(buf_ptr as u64, kbuf.as_ptr(), got as usize) }.is_err() {
             return EFAULT as isize;
         }
     }
     got
+}
+
+/// Does a read of `fd` WAIT when there is nothing to read (K5)? True for a pipe read end, a
+/// socketpair end or an eventfd that was not given O_NONBLOCK. (TCP/UDP sockets wait in their own
+/// paths, by their own flag; files never wait.)
+fn read_blocks(fd: usize) -> bool {
+    if KERNEL_CR3.load(Ordering::Relaxed) == 0 || GsBase::read().as_u64() == 0 { return false; }
+    let percpu = crate::percpu::current();
+    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    if curr_idx >= percpu.scheduler.tasks.len() { return false; }
+    let t = percpu.scheduler.tasks[curr_idx].fd_table.lock();
+    if fd >= FD_MAX || t.is_nonblock(fd) { return false; }
+    matches!(&t[fd], Some(FileDescriptor::PipeRead(_)) | Some(FileDescriptor::UnixStream { .. }) | Some(FileDescriptor::EventFd(_)))
 }
 
 /// The read(2) body, operating on a KERNEL buffer. Only `sys_read_internal` calls it.
@@ -8049,6 +8250,36 @@ fn sys_write_internal(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     }
 }
 
+/// The last bytes each process wrote to fd 2, keyed by tgid, dumped to serial when the process
+/// exits NON-ZERO and dropped otherwise. A helper process whose stderr goes into a pipe its parent
+/// never shows (Ladybird's test-web captures every helper's output) otherwise dies without a word:
+/// RequestServer exiting with status 1 was invisible until this existed. Self-describing failures.
+const STDERR_TAIL_MAX: usize = 1024;
+static STDERR_TAILS: crate::irq_mutex::IrqMutex<alloc::collections::BTreeMap<u64, alloc::collections::VecDeque<u8>>> =
+    crate::irq_mutex::IrqMutex::new(alloc::collections::BTreeMap::new());
+
+fn stderr_tail_record(tgid: u64, data: &[u8]) {
+    let mut tails = STDERR_TAILS.lock();
+    if tails.len() >= 256 && !tails.contains_key(&tgid) { return; } // bounded: never grows without limit
+    let q = tails.entry(tgid).or_insert_with(alloc::collections::VecDeque::new);
+    let data = if data.len() > STDERR_TAIL_MAX { &data[data.len() - STDERR_TAIL_MAX..] } else { data };
+    while q.len() + data.len() > STDERR_TAIL_MAX { q.pop_front(); }
+    q.extend(data.iter().copied());
+}
+
+/// Called once per exiting process (its main thread): print the tail if it failed, then forget it.
+fn stderr_tail_finish(tgid: u64, exit_code: i64) {
+    let tail = STDERR_TAILS.lock().remove(&tgid);
+    if exit_code == 0 { return; }
+    if let Some(q) = tail {
+        let (a, b) = q.as_slices();
+        let mut v = alloc::vec::Vec::with_capacity(q.len());
+        v.extend_from_slice(a);
+        v.extend_from_slice(b);
+        crate::serial_println!("[STDERR pid {} exit {}] {}", tgid, exit_code, alloc::string::String::from_utf8_lossy(&v));
+    }
+}
+
 /// The write(2) body, operating on a KERNEL buffer. Only `sys_write_internal` calls it.
 fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     if len == 0 || fd >= FD_MAX { return EBADF as isize; }
@@ -8061,8 +8292,9 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
     if curr_idx >= percpu.scheduler.tasks.len() { return EBADF as isize; }
     let task = &mut percpu.scheduler.tasks[curr_idx];
-    
+
     let buf_slice = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
+    if fd == 2 { stderr_tail_record(task.tgid, buf_slice); }
 
     // B4: cloned out under a short lock, as in the read path (the socket arm yields).
     let snap = fd_snapshot(task, fd);
@@ -8371,6 +8603,34 @@ fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
 }
 
 // ===================== Ladybird prerequisites: the *at family and small file calls =====================
+
+/// Files Nyx has no filesystem for but Linux software reads, generated fresh on each open (openat
+/// hands back a read-only in-memory file). Each was found missing by a ported program:
+///   /etc/resolv.conf               musl's resolver (curl, Ladybird) — from the current lease
+///   /proc/self/status              Ladybird's Core::Process::is_being_debugged (TracerPid); a
+///                                  missing file failed test-web at start-up ("open: ENOENT")
+///   /proc/sys/vm/overcommit_memory mimalloc; 0 (heuristic overcommit) is true since K1
+fn synthetic_file_text(path: &str) -> Option<alloc::string::String> {
+    match path {
+        "/etc/resolv.conf" => Some(resolv_conf_text()),
+        "/proc/sys/vm/overcommit_memory" => Some(alloc::string::String::from("0\n")),
+        "/proc/self/status" | "/proc/thread-self/status" => {
+            let percpu = crate::percpu::current();
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            let t = percpu.scheduler.tasks.get(curr_idx)?;
+            let name_len = t.name.iter().position(|&b| b == 0).unwrap_or(t.name.len());
+            let name = alloc::string::String::from(core::str::from_utf8(&t.name[..name_len]).unwrap_or("?"));
+            let (tgid, pid, ppid) = (t.tgid, t.pid, t.parent_pid.unwrap_or(0));
+            let mut threads = 0u32;
+            for_each_live_task(|x| if x.tgid == tgid && x.state != crate::scheduler::TaskState::Zombie { threads += 1; });
+            Some(alloc::format!(
+                "Name:\t{}\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\n",
+                name, tgid, pid, ppid, threads.max(1)
+            ))
+        }
+        _ => None,
+    }
+}
 
 /// The text of the synthetic /etc/resolv.conf (see openat): the DHCP lease's DNS server, else the
 /// gateway (home routers answer DNS), else public resolvers. musl reads up to 3 `nameserver`

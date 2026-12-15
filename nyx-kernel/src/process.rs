@@ -155,16 +155,33 @@ pub struct FdTable {
     /// calls that ask for it (`O_CLOEXEC`, `SOCK_CLOEXEC`, `F_SETFD`, `F_DUPFD_CLOEXEC`, `dup3`)
     /// ever set one. `execve` closes every flagged descriptor once the new image is committed.
     pub cloexec: [u64; 4],
+    /// O_NONBLOCK, one bit per slot (K5). For pipes, socketpairs and eventfds — TCP/UDP sockets
+    /// keep theirs on the socket. CLEAR means a read of an empty one BLOCKS, as POSIX requires.
+    /// ★ Before K5 every such read returned EAGAIN; Ladybird's helper launcher reads an error pipe
+    /// right after fork and took that EAGAIN as "exec failed", so no helper could ever start.
+    /// A bit left set by a close path that forgot to clear it can only make a descriptor
+    /// non-blocking — the old behaviour — never block something that asked not to.
+    pub nonblock: [u64; 4],
 }
 
 impl FdTable {
     pub fn new() -> Self {
-        FdTable { fds: alloc::vec![None; FD_MAX], cloexec: [0; 4] }
+        FdTable { fds: alloc::vec![None; FD_MAX], cloexec: [0; 4], nonblock: [0; 4] }
     }
 
     /// A deep copy for `fork`: same descriptors (each `Arc` cloned), same close-on-exec bits.
     pub fn snapshot(&self) -> Self {
-        FdTable { fds: self.fds.clone(), cloexec: self.cloexec }
+        FdTable { fds: self.fds.clone(), cloexec: self.cloexec, nonblock: self.nonblock }
+    }
+
+    pub fn is_nonblock(&self, fd: usize) -> bool {
+        fd < FD_MAX && self.nonblock[fd / 64] & (1u64 << (fd % 64)) != 0
+    }
+
+    pub fn set_nonblock(&mut self, fd: usize, on: bool) {
+        if fd >= FD_MAX { return; }
+        let bit = 1u64 << (fd % 64);
+        if on { self.nonblock[fd / 64] |= bit; } else { self.nonblock[fd / 64] &= !bit; }
     }
 
     /// Whether `fd` is marked close-on-exec. Out-of-range is simply "no".
@@ -224,7 +241,42 @@ pub fn parse_elf(file_data: &[u8]) -> Result<nyx_elfload::ElfImage<'_>, &'static
 /// Parse, then load: for callers with nothing to preserve (PID 1).
 pub fn load_elf_full(file_data: &[u8]) -> Result<LoadedElf, &'static str> {
     let img = parse_elf(file_data)?;
-    load_parsed(file_data, &img)
+    load_parsed(ElfSource::Bytes(file_data), &img)
+}
+
+/// Above this size an executable is NOT read into the kernel heap: execve validates its headers
+/// and copies segments from the file in chunks. Ladybird's helpers are ~115 MB each; reading one
+/// whole failed a kernel-heap allocation and panicked the machine (first Ladybird run on Nyx).
+pub const EXEC_STREAM_ABOVE: usize = 8 << 20;
+/// How much of a streamed executable is read up front for validation: the ELF header and the
+/// program-header table sit at the start (offset 64 for every toolchain Nyx uses).
+const EXEC_HEAD_BYTES: usize = 64 << 10;
+
+/// Where execve gets an executable's bytes: all of it in memory, or the file itself.
+pub enum ElfSource<'a> {
+    Bytes(&'a [u8]),
+    File(&'a crate::vfs::OpenFile),
+}
+
+/// Read what execve needs to validate `path`: `(bytes, file_len, streamed)`. Small files are read
+/// whole (`streamed == false`); large ones only their head, to be validated with
+/// `parse_elf_prefix` and loaded from `ElfSource::File`.
+pub fn read_exec_head(path: &str) -> Option<(alloc::vec::Vec<u8>, u64, bool)> {
+    let len = crate::vfs::VFS.file_size(path)?;
+    if len <= EXEC_STREAM_ABOVE {
+        let data = crate::vfs::VFS.read_file_alloc(path)?;
+        let n = data.len() as u64;
+        return Some((data, n, false));
+    }
+    let mut head = alloc::vec![0u8; EXEC_HEAD_BYTES.min(len)];
+    let got = crate::vfs::OpenFile::new(alloc::string::String::from(path)).read_at(0, &mut head);
+    if got < head.len() { return None; }
+    Some((head, len as u64, true))
+}
+
+/// Validate a streamed executable from its head (see `read_exec_head`).
+pub fn parse_elf_prefix(head: &[u8], file_len: u64) -> Result<nyx_elfload::ElfImage<'_>, &'static str> {
+    nyx_elfload::parse_with_len(head, file_len, crate::uaccess::USER_TOP).map_err(|e| e.as_str())
 }
 
 /// Map and copy a PRE-VALIDATED image into the current address space.
@@ -237,10 +289,18 @@ pub fn load_elf_full(file_data: &[u8]) -> Result<LoadedElf, &'static str> {
 /// The old loader re-read raw program headers and copied `p_offset..p_offset+p_filesz` straight
 /// out of the file buffer with NO bounds, so a crafted file made the kernel copy memory past the
 /// end of its buffer into the new process (SEC-08, B12).
-pub fn load_parsed(file_data: &[u8], img: &nyx_elfload::ElfImage<'_>) -> Result<LoadedElf, &'static str> {
+pub fn load_parsed(src: ElfSource<'_>, img: &nyx_elfload::ElfImage<'_>) -> Result<LoadedElf, &'static str> {
     crate::serial::bc("(elf");
     crate::postmortem::mark(crate::postmortem::PM_ELF_ENTER);
-    crate::serial_println!("[ELF] load_elf_full: {} bytes", file_data.len() as u32);
+    match &src {
+        ElfSource::Bytes(d) => crate::serial_println!("[ELF] load_elf_full: {} bytes", d.len() as u32),
+        ElfSource::File(f) => crate::serial_println!("[ELF] load_elf_full: streaming {}", f.path),
+    }
+    // Streaming copies go through one bounded kernel buffer, allocated once.
+    let mut chunk: alloc::vec::Vec<u8> = match src {
+        ElfSource::File(_) => alloc::vec![0u8; 1 << 20],
+        ElfSource::Bytes(_) => alloc::vec::Vec::new(),
+    };
 
     let mut page_prot: alloc::vec::Vec<(u64, u32)> = alloc::vec::Vec::new();
     for seg in img.loads() {
@@ -268,14 +328,29 @@ pub fn load_parsed(file_data: &[u8], img: &nyx_elfload::ElfImage<'_>) -> Result<
 
         crate::serial::bc(" copy");
         crate::postmortem::mark_at(crate::postmortem::PM_ELF_COPY, seg.vaddr);
-        // Bounds are proven by parse(): this slice cannot run past the file, which was B12.
-        let src = &file_data[seg.offset as usize..(seg.offset + seg.filesz) as usize];
-        unsafe {
-            let dest = seg.vaddr as *mut u8;
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dest, src.len());
-            if seg.memsz > seg.filesz {
-                core::ptr::write_bytes(dest.add(seg.filesz as usize), 0, (seg.memsz - seg.filesz) as usize);
+        let dest = seg.vaddr as *mut u8;
+        match src {
+            ElfSource::Bytes(file_data) => {
+                // Bounds are proven by parse(): this slice cannot run past the file, which was B12.
+                let s = &file_data[seg.offset as usize..(seg.offset + seg.filesz) as usize];
+                unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), dest, s.len()); }
             }
+            ElfSource::File(f) => {
+                // parse_with_len proved offset + filesz <= the file's length; a SHORT read now means
+                // the file changed underneath us, and the half-loaded image must not run.
+                let mut done = 0u64;
+                while done < seg.filesz {
+                    let n = ((seg.filesz - done) as usize).min(chunk.len());
+                    if f.read_at((seg.offset + done) as usize, &mut chunk[..n]) != n {
+                        return Err("short read while loading a segment");
+                    }
+                    unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), dest.add(done as usize), n); }
+                    done += n as u64;
+                }
+            }
+        }
+        if seg.memsz > seg.filesz {
+            unsafe { core::ptr::write_bytes(dest.add(seg.filesz as usize), 0, (seg.memsz - seg.filesz) as usize); }
         }
         crate::serial::bc("=ok");
     }

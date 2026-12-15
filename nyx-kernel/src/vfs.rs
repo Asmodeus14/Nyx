@@ -345,10 +345,24 @@ impl VirtualFileSystem {
     /// Metadata for one path. `None` means the path does not resolve to a mount, or the driver
     /// cannot stat it — the caller turns that into ENOENT.
     pub fn stat(&self, path: &str) -> Option<FileStat> {
-        let (mount_point, rel_path) = self.resolve_mount(path)?;
-        let mounts = self.mounts.lock();
-        let driver = mounts.get(&mount_point)?;
-        driver.stat(&rel_path).ok()
+        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
+            let mounts = self.mounts.lock();
+            if let Some(st) = mounts.get(&mount_point).and_then(|d| d.stat(&rel_path).ok()) {
+                return Some(st);
+            }
+        }
+        // A directory that exists only because a mount lives beneath it (`/mnt` for `/mnt/nvme`)
+        // has no driver behind it, and stat'ing it used to fail. musl's realpath(3) readlink()s
+        // EVERY prefix of the path, so ENOENT on `/mnt` broke realpath for every file on the
+        // disk (found by Ladybird's test-web: "realpath: No such file or directory").
+        let p = path.trim_end_matches('/');
+        if !p.is_empty() {
+            let prefix = alloc::format!("{}/", p);
+            if self.mounts.lock().keys().any(|m| m.starts_with(&prefix)) {
+                return Some(FileStat { mode: S_IFDIR | 0o755, ..Default::default() });
+            }
+        }
+        None
     }
 
     /// Remove an EMPTY directory. Deliberately separate from `delete_file`: the underlying

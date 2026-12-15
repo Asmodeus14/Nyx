@@ -61,12 +61,15 @@ pub enum ElfError {
     EntryNotExecutable,
     DynamicUnsupported,
     InterpUnsupported,
+    /// parse_with_len: the program-header table lies past the prefix given (read more).
+    HeadersTruncated,
 }
 
 impl ElfError {
     pub fn as_str(self) -> &'static str {
         match self {
             ElfError::TooSmall => "file smaller than an ELF header",
+            ElfError::HeadersTruncated => "program headers lie beyond the bytes read",
             ElfError::BadMagic => "bad ELF magic",
             ElfError::NotElf64 => "not ELFCLASS64",
             ElfError::NotLittleEndian => "not little-endian",
@@ -166,7 +169,20 @@ fn u64_at(d: &[u8], o: usize) -> u64 {
 
 /// Validate `data` as a static x86-64 ELF executable that loads entirely below `user_top`.
 pub fn parse(data: &[u8], user_top: u64) -> Result<ElfImage<'_>, ElfError> {
-    let len = data.len() as u64;
+    parse_with_len(data, data.len() as u64, user_top)
+}
+
+/// Validate an executable from a PREFIX of it: `data` is the first bytes of a file whose full
+/// length is `file_len`. Every check is the same as `parse`, against the real length — segments
+/// must lie inside the FILE — and the ELF header plus the whole program-header table must lie
+/// inside `data` (else `HeadersTruncated`: read more and call again).
+///
+/// Why: execve used to read the whole executable into the kernel heap just to validate it. A
+/// Ladybird helper is ~115 MB, the allocation failed, and the kernel panicked. With this the kernel
+/// reads only the headers, validates, and copies segments from the file in chunks.
+pub fn parse_with_len(data: &[u8], file_len: u64, user_top: u64) -> Result<ElfImage<'_>, ElfError> {
+    let len = file_len;
+    if (data.len() as u64) > file_len { return Err(ElfError::TooSmall); }
     if data.len() < EHDR_SIZE { return Err(ElfError::TooSmall); }
     if data[0..4] != [0x7F, b'E', b'L', b'F'] { return Err(ElfError::BadMagic); }
     if data[4] != 2 { return Err(ElfError::NotElf64); }
@@ -186,6 +202,8 @@ pub fn parse(data: &[u8], user_top: u64) -> Result<ElfImage<'_>, ElfError> {
         Some(e) if e <= len => {}
         _ => return Err(ElfError::PhdrTableOutOfBounds),
     }
+    // In the file, but not in the prefix we were given: the caller must read further.
+    if table_end.unwrap() > data.len() as u64 { return Err(ElfError::HeadersTruncated); }
 
     let mut img = ElfImage { data, entry, phoff, phentsize, phnum, phdr_vaddr: 0, tls: None, nloads: 0 };
 
@@ -275,6 +293,28 @@ mod tests {
         assert_eq!(img.phdr_vaddr, V + 64); // the table is inside the loaded file image
     }
     #[test] fn too_small() { assert_eq!(parse(&[0x7F, b'E', b'L', b'F'], TOP).unwrap_err(), ElfError::TooSmall); }
+
+    // parse_with_len: validating from a header prefix, as execve now does for large binaries.
+    #[test] fn prefix_with_real_length_parses_like_the_whole_file() {
+        let b = B::new();
+        let prefix = &b.d[..64 + 56]; // ELF header + the one phdr
+        let img = parse_with_len(prefix, b.d.len() as u64, TOP).unwrap();
+        assert_eq!(img.entry, V);
+        assert_eq!(img.load_count(), 1);
+        assert_eq!(img.loads().next().unwrap().filesz, 0x200);
+    }
+    #[test] fn prefix_missing_part_of_the_phdr_table_says_read_more() {
+        let b = B::new();
+        assert_eq!(parse_with_len(&b.d[..64 + 30], b.d.len() as u64, TOP).unwrap_err(), ElfError::HeadersTruncated);
+    }
+    #[test] fn segments_are_still_checked_against_the_real_file_length() {
+        let b = B::new(); // its PT_LOAD claims 0x200 bytes of file
+        assert_eq!(parse_with_len(&b.d[..64 + 56], 0x100, TOP).unwrap_err(), ElfError::SegmentOutsideFile);
+    }
+    #[test] fn prefix_longer_than_the_claimed_file_is_refused() {
+        let b = B::new();
+        assert_eq!(parse_with_len(&b.d, 0x10, TOP).unwrap_err(), ElfError::TooSmall);
+    }
     #[test] fn bad_magic() { let mut b = B::new(); b.d[1] = b'X'; assert_eq!(b.parse().unwrap_err(), ElfError::BadMagic); }
     #[test] fn not_elf64() { let mut b = B::new(); b.d[4] = 1; assert_eq!(b.parse().unwrap_err(), ElfError::NotElf64); }
     #[test] fn not_little_endian() { let mut b = B::new(); b.d[5] = 2; assert_eq!(b.parse().unwrap_err(), ElfError::NotLittleEndian); }
