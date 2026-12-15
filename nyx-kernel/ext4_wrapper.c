@@ -99,6 +99,31 @@ int nyx_fs_write_file(const char* path, uint32_t offset, const uint8_t* buf, uin
     return (int)bytes_written;
 }
 
+// truncate(2) / ftruncate(2) on a regular file: shrink, or grow with zeros. Returns 1 on success.
+// lwext4's ext4_ftruncate only SHRINKS (a larger size returns EOK and changes nothing), so a grow
+// is done here by writing zeros past the end, as POSIX requires the new bytes to read as zero.
+int nyx_fs_truncate(const char* path, uint64_t size) {
+    ext4_file f;
+    if (ext4_fopen(&f, path, "r+") != EOK) return 0;
+    uint64_t cur = ext4_fsize(&f);
+    int ok = 1;
+    if (size < cur) {
+        ok = ext4_ftruncate(&f, size) == EOK;
+    } else if (size > cur) {
+        static const uint8_t zeros[4096];
+        ext4_fseek(&f, (int64_t)cur, SEEK_SET);
+        uint64_t left = size - cur;
+        while (ok && left > 0) {
+            size_t chunk = left < sizeof zeros ? (size_t)left : sizeof zeros;
+            size_t wrote = 0;
+            ok = ext4_fwrite(&f, zeros, chunk, &wrote) == EOK && wrote == chunk;
+            left -= wrote;
+        }
+    }
+    ext4_fclose(&f);
+    return ok;
+}
+
 int nyx_fs_get_size(const char* path) {
     ext4_file f;
     if (ext4_fopen(&f, path, "r") != EOK) return -1;

@@ -4990,6 +4990,22 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             drop(t);
         },
 
+        76 => { // SYS_TRUNCATE(path, length) — K2
+            let len = arg2 as i64;
+            if len < 0 { frame.rax = EINVAL as u64; return; }
+            let path = match unsafe { user_cstr(arg1) } {
+                Some(p) => p,
+                None => { frame.rax = EFAULT as u64; return; }
+            };
+            frame.rax = if crate::vfs::VFS.open_path(&path).is_none() {
+                ENOENT as u64
+            } else if crate::vfs::VFS.truncate(&path, len as u64) {
+                0
+            } else {
+                EIO as u64
+            };
+        },
+
         77 => { // SYS_FTRUNCATE(fd, length)
             let fd = arg1 as usize;
             let len = arg2 as i64;
@@ -4998,8 +5014,12 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
             let m = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
                 Some(FileDescriptor::MemFd(m)) => m.clone(),
-                // Regular files: the VFS has no truncate yet, so this is refused rather than faked.
-                Some(FileDescriptor::File(_)) => { frame.rax = EINVAL as u64; return; }
+                // K2: regular files. Found by Ladybird's TestLibCoreStream; SQLite's journal/WAL and
+                // Ladybird's disk cache shrink files this way.
+                Some(FileDescriptor::File(f)) => {
+                    frame.rax = if crate::vfs::VFS.truncate(&f.path, len as u64) { 0 } else { EIO as u64 };
+                    return;
+                }
                 Some(_) => { frame.rax = EINVAL as u64; return; }
                 None => { frame.rax = EBADF as u64; return; }
             };

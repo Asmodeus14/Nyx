@@ -257,6 +257,30 @@ int main(int argc, char **argv) {
     close(dfd);
     close(p[0]); close(p[1]);
 
+    // K2: found by Ladybird's TestLibCoreStream (EINVAL on a regular file). SQLite's journal and
+    // Ladybird's disk cache shrink files this way.
+    section("truncate / ftruncate on a regular file");
+    char tpath[256];
+    snprintf(tpath, sizeof tpath, "%s/sysprobe.trunc", dir);
+    unlink(tpath);
+    int tf = open(tpath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    check(tf >= 0 && write(tf, "hello world", 11) == 11, "a file with 11 bytes");
+    struct stat tst;
+    check(ftruncate(tf, 5) == 0 && fstat(tf, &tst) == 0 && tst.st_size == 5, "ftruncate shrinks it to 5");
+    char tb[16] = {0};
+    check(pread(tf, tb, sizeof tb, 0) == 5 && memcmp(tb, "hello", 5) == 0, "...and the first 5 bytes are intact");
+    check(ftruncate(tf, 4096) == 0 && fstat(tf, &tst) == 0 && tst.st_size == 4096, "ftruncate grows it to 4096");
+    char zb[64];
+    memset(zb, 0x7f, sizeof zb);
+    int zero = pread(tf, zb, sizeof zb, 5) == sizeof zb;
+    for (size_t i = 0; i < sizeof zb; i++) if (zb[i]) zero = 0;
+    check(zero, "...and the grown part reads as zeros");
+    close(tf);
+    check(truncate(tpath, 0) == 0 && stat(tpath, &tst) == 0 && tst.st_size == 0, "truncate(path, 0) empties it");
+    errno = 0;
+    check(truncate("/nonexistent-sysprobe-file", 0) < 0 && errno == ENOENT, "truncate on a missing path is ENOENT");
+    unlink(tpath);
+
     // curl's multi handle and Ladybird's event loop wake themselves through one. Missing, every
     // curl transfer on Nyx failed with CURLE_OUT_OF_MEMORY.
     section("eventfd");
