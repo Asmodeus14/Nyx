@@ -17,6 +17,9 @@
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/uio.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -233,6 +236,42 @@ int main(void) {
         close(d);
     }
     if (!answered) printf("  skip  no DNS reply from any resolver within 3 s (no network?)\n");
+
+    // The path musl's resolver (getaddrinfo — curl's, Ladybird's) actually takes: sendmsg, then
+    // recvmsg, then a memcmp of ALL 16 bytes of msg_name against the server it asked. Nyx's recvmsg
+    // once left msg_name unfilled on UDP, every reply was discarded, and getaddrinfo timed out while
+    // recvfrom to the same server worked. Only meaningful once a resolver has answered.
+    if (answered) {
+        section("the resolver's own path: sendmsg/recvmsg, then getaddrinfo");
+        const char *ns = NULL;
+        for (int i = 0; i < 3; i++) if (resolvers[i][0]) { ns = resolvers[i]; break; }
+        int d = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        struct sockaddr_in any0 = sin_of("0.0.0.0", 0), rs = sin_of(ns, 53);
+        bind(d, (struct sockaddr *)&any0, sizeof any0);
+        struct iovec siov = { (void *)q, sizeof q };
+        struct msghdr sm = { .msg_name = &rs, .msg_namelen = sizeof rs, .msg_iov = &siov, .msg_iovlen = 1 };
+        check(sendmsg(d, &sm, MSG_NOSIGNAL) == (ssize_t)sizeof q, "sendmsg to the resolver (msg_name, MSG_NOSIGNAL)");
+        unsigned char ans[512];
+        struct sockaddr_in got;
+        memset(&got, 0xAA, sizeof got); // so an unwritten sin_zero shows up
+        struct iovec riov = { ans, sizeof ans };
+        struct msghdr rm = { .msg_name = &got, .msg_namelen = sizeof got, .msg_iov = &riov, .msg_iovlen = 1 };
+        struct pollfd pf = { d, POLLIN, 0 };
+        ssize_t rn = -1;
+        if (poll(&pf, 1, 3000) == 1) rn = recvmsg(d, &rm, 0);
+        check(rn > 12 && ans[0] == 0x4e && ans[1] == 0x59, "poll + recvmsg get the reply");
+        check(rm.msg_namelen == sizeof got && memcmp(&got, &rs, sizeof rs) == 0,
+              "msg_name is byte-for-byte the resolver's address (musl's memcmp)");
+        close(d);
+
+        struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *res = NULL;
+        long g0 = now_ms();
+        int gai = getaddrinfo("example.com", "443", &hints, &res);
+        long gms = now_ms() - g0;
+        check(gai == 0 && res, "getaddrinfo(\"example.com\") resolves");
+        printf("        getaddrinfo: %s in %ld ms\n", gai == 0 ? "ok" : gai_strerror(gai), gms);
+        if (res) freeaddrinfo(res);
+    }
 
     printf("udpprobe: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     fflush(stdout);

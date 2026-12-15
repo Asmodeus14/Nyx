@@ -4651,6 +4651,30 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     tx.lock().push(&data, fds);
                     frame.rax = n as u64;
                 }
+                // UDP: ALL the iovecs form ONE datagram, sent to msg_name when given (an unconnected
+                // socket has nowhere else to send), else to the connected peer. The generic arm
+                // below ignored msg_name (EDESTADDRREQ unconnected) and sent each iovec as its own
+                // datagram — the mirror image of the recvmsg bug that broke musl's resolver.
+                FileDescriptor::Socket(ref sm) if udp_of(fd).is_some() => {
+                    if !fds.is_empty() { frame.rax = EOPNOTSUPP as u64; return; }
+                    let remote = sm.lock().remote;
+                    drop(target);
+                    let raw: [u64; 2] = match crate::uaccess::read_user(arg2) { Some(r) => r, None => { frame.rax = EFAULT as u64; return; } };
+                    let dest = if raw[0] != 0 {
+                        match read_sockaddr_in(raw[0], (raw[1] as u32) as usize) { Ok(e) => e, Err(e) => { frame.rax = e as u64; return; } }
+                    } else {
+                        match remote { Some(r) => r, None => { frame.rax = EDESTADDRREQ as u64; return; } }
+                    };
+                    let mut data: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    for i in 0..m.iovlen {
+                        let (base, len) = match read_iov(m.iov, i) { Ok(v) => v, Err(e) => { frame.rax = e as u64; return; } };
+                        if len == 0 { continue; }
+                        if data.len() + len > 65507 { frame.rax = EMSGSIZE as u64; return; }
+                        match crate::uaccess::user_bytes(base, len) { Some(b) => data.extend_from_slice(&b), None => { frame.rax = EFAULT as u64; return; } }
+                    }
+                    let (_keep, stack, gen, handle, _nb, _t) = match udp_of(fd) { Some(u) => u, None => { frame.rax = EBADF as u64; return; } };
+                    frame.rax = udp_send_datagram(stack, gen, handle, &data, dest) as u64;
+                }
                 _ => {
                     // Other sockets carry data only. Each iov goes through the ordinary write path,
                     // which already handles TCP, UDP and pipes; descriptors cannot ride on them.
@@ -4763,6 +4787,42 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     }
                     if finish_msghdr(arg2, control_used, flags_out).is_err() { frame.rax = EFAULT as u64; return; }
                     frame.rax = data.len() as u64;
+                }
+                // ★ UDP: one datagram, WITH its sender in msg_name. The generic arm below reads
+                // through read() and finish_msghdr writes msg_namelen = 0 — fine for unnamed
+                // socketpairs, fatal for DNS: musl's resolver receives with recvmsg and DISCARDS any
+                // reply whose sender is not byte-for-byte the server it asked, so every answer was
+                // dropped and getaddrinfo timed out (Dell: "Try again" in exactly the 2 s timeout,
+                // while recvfrom to the same router worked). curl then hung behind its resolver.
+                FileDescriptor::Socket(_) if udp_of(fd).is_some() => {
+                    drop(target);
+                    const MSG_TRUNC: u32 = 0x20;
+                    let raw: [u64; 2] = match crate::uaccess::read_user(arg2) { Some(r) => r, None => { frame.rax = EFAULT as u64; return; } };
+                    let (name, namelen) = (raw[0], raw[1] as u32);
+                    let (_keep, stack, gen, handle, nb, timeout_ms) = match udp_of(fd) { Some(u) => u, None => { frame.rax = EBADF as u64; return; } };
+                    // A datagram is at most 64 KiB; anything past the caller's room is truncated.
+                    let mut kbuf: alloc::vec::Vec<u8> = alloc::vec![0u8; 65536];
+                    let (n, from) = match udp_recv_wait(stack, gen, handle, nb || arg3 & MSG_DONTWAIT != 0, timeout_ms, &mut kbuf) {
+                        Ok(r) => r,
+                        Err(e) => { frame.rax = e as u64; return; } // header untouched on failure
+                    };
+                    let kept = n.min(capacity);
+                    if let Err(e) = scatter_iov(&m, &kbuf[..kept]) { frame.rax = e as u64; return; }
+                    let mut namelen_out = 0u32;
+                    if name != 0 {
+                        let mut sa = [0u8; 16]; // sockaddr_in, sin_zero cleared: musl memcmps all 16
+                        sa[0..2].copy_from_slice(&2u16.to_ne_bytes());
+                        sa[2..4].copy_from_slice(&from.port.to_be_bytes());
+                        if let smoltcp::wire::IpAddress::Ipv4(v4) = from.addr { sa[4..8].copy_from_slice(v4.as_bytes()); }
+                        let k = (namelen as usize).min(16);
+                        if k > 0 && unsafe { crate::uaccess::copy_to_user(name, sa.as_ptr(), k) }.is_err() { frame.rax = EFAULT as u64; return; }
+                        namelen_out = 16;
+                    }
+                    let flags_out = if n > capacity { MSG_TRUNC } else { 0 };
+                    let ok = crate::uaccess::write_user(arg2 + 8, &namelen_out)
+                        && crate::uaccess::write_user(arg2 + 40, &0u64)
+                        && crate::uaccess::write_user(arg2 + 48, &flags_out);
+                    frame.rax = if ok { kept as u64 } else { EFAULT as u64 };
                 }
                 _ => {
                     drop(target);
@@ -8234,13 +8294,21 @@ fn sys_sendto(fd: usize, buf: u64, len: usize, _flags: u64, addr: u64, addrlen: 
     };
     let dest = match read_sockaddr_in(addr, addrlen as usize) { Ok(e) => e, Err(e) => return e as isize };
     let data = match crate::uaccess::user_bytes(buf, len) { Some(d) => d, None => return EFAULT as isize };
+    udp_send_datagram(stack, gen, handle, &data, dest)
+}
+
+/// Queue ONE datagram on a UDP socket and put it on the wire. Shared by sendto and sendmsg.
+fn udp_send_datagram(
+    stack: crate::drivers::net::NetStack, gen: u64, handle: smoltcp::iface::SocketHandle,
+    data: &[u8], dest: smoltcp::wire::IpEndpoint,
+) -> isize {
     let sent = crate::drivers::net::with_sockets(stack, gen, |sockets| {
-        sockets.get_mut::<smoltcp::socket::udp::Socket>(handle).send_slice(&data, dest).is_ok()
+        sockets.get_mut::<smoltcp::socket::udp::Socket>(handle).send_slice(data, dest).is_ok()
     });
     match sent {
         Some(true) => {
             crate::drivers::net::poll_stack(stack); // put it on the wire now, not on the next poll
-            len as isize
+            data.len() as isize
         }
         Some(false) => EAGAIN as isize,   // TX buffer full
         None => EBADF as isize,           // the stack is gone
