@@ -3768,6 +3768,21 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             frame.rax = if crate::vfs::VFS.symlink(target, path) { 0 } else { EACCES as u64 };
         },
 
+        221 => { // SYS_FADVISE64(fd, offset, len, advice)
+            // Advice only: Linux may ignore it, and so does Nyx (there is no page cache to steer).
+            // Still validated the way Linux does, so a caller's error handling sees the same
+            // answers: EBADF for a closed fd, ESPIPE for a pipe/socket, EINVAL for unknown advice.
+            // Found by Ladybird's test-web (logged as unimplemented after #9).
+            let fd = arg1 as usize;
+            let snap = match current_fd_table() { Some(t) if fd < FD_MAX => t.lock()[fd].clone(), _ => None };
+            frame.rax = match snap {
+                None => EBADF as u64,
+                Some(_) if arg4 > 5 => EINVAL as u64, // POSIX_FADV_NORMAL..NOREUSE are 0..5
+                Some(FileDescriptor::File(_)) => 0,
+                Some(_) => ESPIPE as u64,
+            };
+        },
+
         253 | 294 => { // SYS_INOTIFY_INIT() / SYS_INOTIFY_INIT1(flags)
             // An instance is a pipe read end whose queue crate::inotify also holds (so it never
             // reads as EOF) and writes events into. See inotify.rs.
