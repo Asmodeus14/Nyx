@@ -22,6 +22,10 @@ for p in "$HERE"/patches/*.patch; do
   fi
 done
 
+# The Nyx front-end's sources live in the Nyx repo (ports/ladybird/ui-nyx); patch 0002 only adds the
+# GUI-framework hook and a placeholder. Copy them over the placeholder on every configure.
+cp "$HERE"/ui-nyx/* "$LB/UI/Nyx/"
+
 # ICU's data as ONE shared file, not 33 MB inside every binary that touches LibUnicode (see
 # ports/ladybird/icu/icudata_stub.c): FindICU's data library is pointed at the empty stub.
 STUB="$B/../nyx-icu-stub"

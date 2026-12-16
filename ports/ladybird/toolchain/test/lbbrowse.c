@@ -1,0 +1,37 @@
+/*
+ * lbbrowse — start the Ladybird browser front-end on Nyx (stage 1 of the front-end plan).
+ *
+ * Like lbweb: Nyx's `exec` passes no arguments, so this sets Ladybird's environment and execve()s
+ * /mnt/nvme/ladybird/bin/Ladybird with the URL read from /mnt/nvme/ladybird/url (one line), or
+ * about:blank. Lives next to the bundle; not part of the boot image.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+#define ROOT "/mnt/nvme/ladybird"
+
+int main(void)
+{
+    char url[1024] = "about:blank";
+    FILE *f = fopen(ROOT "/url", "r");
+    if (f) {
+        if (fgets(url, sizeof url, f)) url[strcspn(url, "\r\n")] = 0;
+        fclose(f);
+    }
+    if (chdir(ROOT) != 0) { perror("lbbrowse: chdir"); return 1; }
+    printf("lbbrowse: opening %s\n", url);
+    fflush(stdout);
+    // --disable-sql-database: SQLite fails with "disk I/O error" on Nyx so far (tracked separately).
+    char *argv[] = { ROOT "/bin/Ladybird", "--force-cpu-painting", "--disable-sandbox", "--disable-sql-database", url, NULL };
+    char *envp[] = {
+        "HOME=/tmp", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp",
+        "ICU_DATA=/mnt/nvme/share/icu",
+        "FONTCONFIG_FILE=" ROOT "/etc/fonts/fonts.conf",
+        "PATH=" ROOT "/bin:" ROOT "/libexec",
+        NULL,
+    };
+    execve(argv[0], argv, envp);
+    perror("lbbrowse: execve");
+    return 1;
+}
