@@ -7,6 +7,7 @@
 //   - TCP: connect to a port nobody listens on -> ECONNREFUSED (blocking), SO_ERROR (non-blocking)
 //   - UDP: server bound to 127.0.0.1, client connect()ed; send, recvfrom reports the client's
 //     127.0.0.1 address, the reply via sendto comes back, FIONREAD = the datagram's size
+//   - TCP: a listener bound to 0.0.0.0 (INADDR_ANY) accepts a connection to 127.0.0.1 (#8)
 //
 // Linux-verified on the host first. Every wait is bounded; results are checked by effect.
 
@@ -61,7 +62,7 @@ static int read_wait(int fd, char *buf, int n, int ms) {
     return -2;
 }
 
-enum { TCP_PORT = 9191, UDP_PORT = 9192, DEAD_PORT = 9193 };
+enum { TCP_PORT = 9191, UDP_PORT = 9192, DEAD_PORT = 9193, ANY_PORT = 9194 };
 
 static volatile int client_ok;
 static void *tcp_client(void *arg) {
@@ -160,6 +161,35 @@ int main(void) {
         check(rc == -1 && errno == ECONNREFUSED, "non-blocking connect to a closed port: ECONNREFUSED");
     }
     close(c);
+
+    section("INADDR_ANY listener reached via 127.0.0.1");
+    {
+        int la2 = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        setsockopt(la2, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in any = { 0 };
+        any.sin_family = AF_INET;
+        any.sin_port = htons(ANY_PORT);
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        check(bind(la2, (struct sockaddr *)&any, sizeof any) == 0 && listen(la2, 4) == 0, "bind(0.0.0.0:9194) + listen");
+        int acc = 0; socklen_t ol = sizeof acc;
+        check(getsockopt(la2, SOL_SOCKET, SO_ACCEPTCONN, &acc, &ol) == 0 && acc == 1, "SO_ACCEPTCONN == 1");
+        int cc = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in to = lo(ANY_PORT);
+        check(connect(cc, (struct sockaddr *)&to, sizeof to) == 0, "connect(127.0.0.1:9194)");
+        p = (struct pollfd){ la2, POLLIN, 0 };
+        check(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN), "poll: listener readable");
+        struct sockaddr_in pa; socklen_t pal = sizeof pa;
+        int ss = accept4(la2, (struct sockaddr *)&pa, &pal, SOCK_CLOEXEC);
+        check(ss >= 0 && is_lo(&pa), "accept: peer is 127.0.0.1");
+        check(write(cc, "any!", 4) == 4, "client writes");
+        memset(buf, 0, sizeof buf);
+        check(ss >= 0 && read_wait(ss, buf, sizeof buf, 3000) == 4 && memcmp(buf, "any!", 4) == 0, "server reads it");
+        errno = 0;
+        check(accept4(la2, NULL, NULL, 0) == -1 && errno == EAGAIN, "nothing else pending: EAGAIN");
+        if (ss >= 0) close(ss);
+        close(cc);
+        close(la2);
+    }
 
     section("UDP on 127.0.0.1");
     int us = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);

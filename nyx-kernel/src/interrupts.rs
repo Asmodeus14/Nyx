@@ -809,17 +809,21 @@ fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
         },
 
         FileDescriptor::Socket(sock_mtx) => {
-            let (kind, stack, gen, pool) = {
+            let (kind, stack, gen, pool, loop_pool) = {
                 let s = sock_mtx.lock();
-                (s.kind.clone(), s.stack, s.gen, s.listen_pool.clone())
+                (s.kind.clone(), s.stack, s.gen, s.listen_pool.clone(), s.loop_pool.clone())
             };
             // K4c: a TCP LISTENER is readable while a connection is ready to accept. Its own
             // handle is never connected (it sits Closed), and the arm below would read that as
             // "refused" — readable+HUP forever — so it must not be consulted at all.
-            if !pool.is_empty() {
-                let ready = crate::drivers::net::with_sockets(stack, gen, |set| {
-                    pool.iter().any(|&h| tcp_acceptable(set.get_mut::<smoltcp::socket::tcp::Socket>(h).state()))
-                }).unwrap_or(false);
+            if !pool.is_empty() || !loop_pool.is_empty() {
+                let any_ready = |st: crate::drivers::net::NetStack, g: u64, p: &[smoltcp::iface::SocketHandle]| {
+                    !p.is_empty() && crate::drivers::net::with_sockets(st, g, |set| {
+                        p.iter().any(|&h| tcp_acceptable(set.get_mut::<smoltcp::socket::tcp::Socket>(h).state()))
+                    }).unwrap_or(false)
+                };
+                let ready = any_ready(stack, gen, &pool)
+                    || any_ready(crate::drivers::net::NetStack::Loopback, 0, &loop_pool);
                 return (ready, false, false);
             }
             let r = match kind {
@@ -5143,7 +5147,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 },
                 (SOL_SOCKET, SO_ACCEPTCONN) => match &target {
                     FileDescriptor::UnixSocket(s) => s.lock().listener.is_some() as i32,
-                    FileDescriptor::Socket(m) => !m.lock().listen_pool.is_empty() as i32,
+                    FileDescriptor::Socket(m) => m.lock().is_listening() as i32,
                     _ => 0,
                 },
                 (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
@@ -8609,7 +8613,7 @@ fn move_to_loopback(m: &Arc<Mutex<KernelSocket>>) -> i64 {
     use crate::drivers::net::NetStack;
     let (kind, stack, gen, port, listening) = {
         let k = m.lock();
-        (k.kind.clone(), k.stack, k.gen, k.local_port, !k.listen_pool.is_empty())
+        (k.kind.clone(), k.stack, k.gen, k.local_port, k.is_listening())
     };
     if stack == NetStack::Loopback { return 0; }
     if listening { return EINVAL; }
@@ -8996,12 +9000,12 @@ static TCP_ACCEPT_LOCK: crate::irq_mutex::IrqMutex<()> = crate::irq_mutex::IrqMu
 fn sys_tcp_listen(m: &Arc<Mutex<KernelSocket>>, backlog: i64) -> i64 {
     let (kind, stack, gen, port, listening) = {
         let k = m.lock();
-        (k.kind.clone(), k.stack, k.gen, k.local_port, !k.listen_pool.is_empty())
+        (k.kind.clone(), k.stack, k.gen, k.local_port, k.is_listening())
     };
     if !matches!(kind, SocketKind::Tcp(_)) { return EOPNOTSUPP; } // UDP cannot listen
     if listening { return 0; } // listen() again only changes the backlog
     let n = (backlog.max(1) as usize).min(TCP_LISTEN_POOL_MAX);
-    let pool = crate::drivers::net::with_sockets(stack, gen, |set| {
+    let build = |st: crate::drivers::net::NetStack, g: u64| crate::drivers::net::with_sockets(st, g, |set| {
         let mut v = alloc::vec::Vec::new();
         for _ in 0..n {
             match new_tcp_listener(set, port) { Some(h) => v.push(h), None => break }
@@ -9011,9 +9015,22 @@ fn sys_tcp_listen(m: &Arc<Mutex<KernelSocket>>, backlog: i64) -> i64 {
         }
         v
     });
+    let pool = build(stack, gen);
+    if matches!(pool, Some(ref v) if v.is_empty()) { return EINVAL; } // smoltcp refused (port 0)
+    // #8: a listener on a real link also listens on loopback, as INADDR_ANY does on Linux, so a
+    // server bound to 0.0.0.0 is reachable at 127.0.0.1. It also keeps a 0.0.0.0 listener working
+    // when no real link is up at all (pool == None). A socket bound to 127.x is already on
+    // loopback (bind moved it) and needs no second pool.
+    // Known over-acceptance: a listener bound to one SPECIFIC real address also takes 127.0.0.1
+    // (TCP bind records only the port).
+    let loop_pool = if stack != crate::drivers::net::NetStack::Loopback {
+        build(crate::drivers::net::NetStack::Loopback, 0).unwrap_or_default()
+    } else {
+        alloc::vec::Vec::new()
+    };
     match pool {
-        Some(v) if !v.is_empty() => { m.lock().listen_pool = v; 0 }
-        Some(_) => EINVAL,
+        Some(v) => { let mut k = m.lock(); k.listen_pool = v; k.loop_pool = loop_pool; 0 }
+        None if !loop_pool.is_empty() => { m.lock().loop_pool = loop_pool; 0 }
         None => EBADF, // the stack is gone
     }
 }
@@ -9025,14 +9042,22 @@ fn sys_tcp_accept(fd: usize, m: &Arc<Mutex<KernelSocket>>, addr: u64, addrlen: u
     if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return EINVAL; }
     let _ = fd;
     loop {
-        let (stack, gen, port, pool, nonblock) = {
+        let (own_stack, own_gen, port, own_pool, loop_pool, nonblock) = {
             let k = m.lock();
-            (k.stack, k.gen, k.local_port, k.listen_pool.clone(), k.non_blocking)
+            (k.stack, k.gen, k.local_port, k.listen_pool.clone(), k.loop_pool.clone(), k.non_blocking)
         };
-        if pool.is_empty() { return EINVAL; } // not listening
-        crate::drivers::net::poll_stack(stack);
+        if own_pool.is_empty() && loop_pool.is_empty() { return EINVAL; } // not listening
 
-        let taken = {
+        // Scan the listener's own stack first, then its loopback pool (#8). The connection lives in
+        // whichever stack its pool socket was in.
+        let mut taken = None;
+        for (is_loop, stack, gen, pool) in [
+            (false, own_stack, own_gen, own_pool),
+            (true, crate::drivers::net::NetStack::Loopback, 0u64, loop_pool),
+        ] {
+          if pool.is_empty() { continue; }
+          crate::drivers::net::poll_stack(stack);
+          let t = {
             let _g = TCP_ACCEPT_LOCK.lock();
             let found = crate::drivers::net::with_sockets(stack, gen, |set| {
                 for &h in &pool {
@@ -9053,17 +9078,21 @@ fn sys_tcp_accept(fd: usize, m: &Arc<Mutex<KernelSocket>>, addr: u64, addrlen: u
                 // Swap under the accept lock: the handed-out handle leaves the pool before anyone
                 // else can scan it. (The KernelSocket mutex is taken AFTER the set lock is gone.)
                 let mut k = m.lock();
-                k.listen_pool.retain(|x| x != h);
-                if let Some(f) = fresh { k.listen_pool.push(*f); }
+                let p = if is_loop { &mut k.loop_pool } else { &mut k.listen_pool };
+                p.retain(|x| x != h);
+                if let Some(f) = fresh { p.push(*f); }
             }
             found
-        };
+          };
+          if let Some((h, remote, _)) = t { taken = Some((h, remote, stack, gen)); break; }
+        }
 
-        if let Some((h, remote, _)) = taken {
+        if let Some((h, remote, stack, gen)) = taken {
             let ks = KernelSocket {
                 kind: SocketKind::Tcp(h), local_port: port, remote,
                 non_blocking: flags & SOCK_NONBLOCK != 0, stack, gen,
                 timeout_ms: 0, torn_down: false, listen_pool: alloc::vec::Vec::new(),
+                loop_pool: alloc::vec::Vec::new(),
             };
             let table = match current_fd_table() { Some(t) => t, None => return EBADF };
             let mut t = table.lock();
@@ -9356,6 +9385,7 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
                     timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
                     torn_down: false,
                     listen_pool: alloc::vec::Vec::new(),
+                    loop_pool: alloc::vec::Vec::new(),
                 };
                 t[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
                 t.set_cloexec(i, cloexec);

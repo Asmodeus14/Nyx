@@ -83,6 +83,18 @@ pub struct KernelSocket {
     /// Freed by `Drop` UNCONDITIONALLY (the `torn_down` paths only free `kind`), so every way a
     /// listener can die — close, exit, exec, dup2 over it — releases the pool too.
     pub listen_pool: alloc::vec::Vec<smoltcp::iface::SocketHandle>,
+    /// #8: the same accept pool on the LOOPBACK stack, for a listener that lives on a real link
+    /// (bound to 0.0.0.0 or never bound). On Linux such a listener also accepts 127.0.0.1; here
+    /// the stacks are separate smoltcp instances, so it needs its own pool there. Empty for a
+    /// socket that is itself on loopback. Freed by `Drop` like `listen_pool`.
+    pub loop_pool: alloc::vec::Vec<smoltcp::iface::SocketHandle>,
+}
+
+impl KernelSocket {
+    /// A TCP listener: an accept pool exists on its own stack, on loopback, or both.
+    pub fn is_listening(&self) -> bool {
+        !self.listen_pool.is_empty() || !self.loop_pool.is_empty()
+    }
 }
 
 impl Drop for KernelSocket {
@@ -99,6 +111,9 @@ impl Drop for KernelSocket {
         }
         for h in self.listen_pool.drain(..) {
             crate::drivers::net::queue_socket_reap(self.stack, self.gen, SocketKind::Tcp(h));
+        }
+        for h in self.loop_pool.drain(..) {
+            crate::drivers::net::queue_socket_reap(crate::drivers::net::NetStack::Loopback, 0, SocketKind::Tcp(h));
         }
     }
 }
