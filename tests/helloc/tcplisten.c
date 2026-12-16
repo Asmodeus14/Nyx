@@ -8,6 +8,9 @@
 //   - poll says readable once a client connects; accept4 gives a working connection with the
 //     peer's address, flags honoured
 //   - three connections in a row (the pool refills after each accept)
+//   - a fourth "bulk" connection: write 256 KiB and close() IMMEDIATELY. The host must receive
+//     every byte and then EOF. Closing used to abort the socket, losing whatever was still queued
+//     (up to the 32 KiB send buffer) and sending no FIN — #7, graceful close on the real link.
 //
 // Linux-verified on the host first (with a local client).
 
@@ -34,6 +37,21 @@ static void check(int ok, const char *what) {
 static void sleep_ms(long ms) {
     struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
+}
+
+#define BULK (256 * 1024)
+
+/* Write all of buf to a non-blocking socket, waiting on POLLOUT when the send buffer is full. */
+static int write_all(int fd, const unsigned char *buf, int n) {
+    int done = 0;
+    for (int spins = 0; done < n && spins < 20000; spins++) {
+        int w = (int)write(fd, buf + done, n - done);
+        if (w > 0) { done += w; continue; }
+        if (w < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        struct pollfd q = { fd, POLLOUT, 0 };
+        poll(&q, 1, 50);
+    }
+    return done;
 }
 
 static int read_wait(int fd, char *buf, int n, int ms) {
@@ -87,6 +105,25 @@ int main(void) {
         check(write(s, "pong", 4) == 4, "write pong");
         sleep_ms(200);
         close(s);
+    }
+
+    // Bulk: the host connects a 4th time and sends "bulk"; we answer with BULK patterned bytes and
+    // close with no pause, so the tail is still in the send buffer at close().
+    p.revents = 0;
+    if (poll(&p, 1, 120000) == 1) {
+        int s = accept4(l, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        check(s >= 0, "bulk: accept4");
+        if (s >= 0) {
+            char buf[8] = { 0 };
+            check(read_wait(s, buf, 4, 10000) == 4 && memcmp(buf, "bulk", 4) == 0, "bulk: read request");
+            static unsigned char big[BULK];
+            for (int i = 0; i < BULK; i++) big[i] = (unsigned char)(i * 7 + (i >> 9));
+            check(write_all(s, big, BULK) == BULK, "bulk: wrote 256 KiB");
+            close(s); // immediately — the host verifies it got all of it, then EOF
+            printf("    bulk: closed right after the last write (host checks the byte count)\n");
+        }
+    } else {
+        check(0, "bulk: client connected");
     }
     close(l);
     printf("tcplisten: %s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");

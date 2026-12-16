@@ -636,7 +636,7 @@ pub fn destroy_socket_deferred(stack: NetStack, gen: u64, kind: crate::scheduler
         NetStack::Wired => x86_64::instructions::interrupts::without_interrupts(|| {
             match GLOBAL_SOCKETS.lock().as_mut() {
                 Some(s) => {
-                    free_in(s, &kind);
+                    close_on_link(stack, gen, s, &kind);
                     true
                 }
                 None => true, // no set at all: nothing to free
@@ -649,7 +649,7 @@ pub fn destroy_socket_deferred(stack: NetStack, gen: u64, kind: crate::scheduler
                 match WIFI_SOCKETS.try_lock() {
                     Some(mut g) => match g.as_mut() {
                         Some(s) => {
-                            free_in(s, &kind);
+                            close_on_link(stack, gen, s, &kind);
                             true
                         }
                         None => true,
@@ -692,10 +692,91 @@ fn free_in(sockets: &mut SocketSet<'static>, kind: &crate::scheduler::SocketKind
     }
 }
 
-/// Free any deferred sockets belonging to `stack`. Called by the pollers with `sockets` already held.
+/// Free any deferred sockets belonging to `stack`, and finish any lingering closes. Called by the
+/// pollers with `sockets` already held.
 fn drain_reaps(stack: NetStack, gen: u64, sockets: &mut SocketSet<'static>) {
     for kind in take_reaps(stack, gen).iter() {
-        free_in(sockets, kind);
+        close_on_link(stack, gen, sockets, kind);
+    }
+    reap_lingering(stack, gen, sockets);
+}
+
+/// TCP sockets that have been close()d by their program but are still finishing on the wire:
+/// (stack, generation, handle, give-up deadline in UPTIME_MS).
+///
+/// ★ Before this, closing a TCP socket on a real link was abort()+remove(): anything written but not
+/// yet sent died with the socket, and the peer got an RST instead of EOF. A program that wrote a
+/// request or a response and closed straight away (the normal pattern) could lose its tail — the
+/// loopback stack hit exactly that with Ladybird's tcp_socket_write. Now the socket is close()d
+/// (smoltcp sends the queued data, then a FIN) and kept in the set until it reaches Closed or
+/// TimeWait, or the deadline passes, at which point it is aborted and removed. The handle stays
+/// occupied meanwhile, so it cannot be reissued to another socket.
+static LINGER: Mutex<Vec<(NetStack, u64, SocketHandle, u64)>> = Mutex::new(Vec::new());
+
+/// How long a closing socket may linger before it is aborted: covers a peer that never ACKs our
+/// FIN or never sends its own (FinWait2 has no timeout in smoltcp).
+const LINGER_MS: u64 = 30_000;
+
+/// Close a socket on a REAL link (wired / Wi-Fi). UDP is removed at once; TCP closes gracefully
+/// and lingers (see LINGER). Caller holds `sockets` with that stack's lock discipline.
+fn close_on_link(
+    stack: NetStack,
+    gen: u64,
+    sockets: &mut SocketSet<'static>,
+    kind: &crate::scheduler::SocketKind,
+) {
+    use smoltcp::socket::tcp::State;
+    let h = match *kind {
+        crate::scheduler::SocketKind::Tcp(h) => h,
+        crate::scheduler::SocketKind::Udp(_) => return free_in(sockets, kind),
+    };
+    let s = sockets.get_mut::<smoltcp::socket::tcp::Socket>(h);
+    // Unread data at close is an RST on Linux too: the peer must learn we did not consume it, and
+    // lingering would only sit behind a zero window.
+    if s.recv_queue() > 0 || matches!(s.state(), State::Closed | State::TimeWait) {
+        return free_in(sockets, kind);
+    }
+    s.close(); // FIN once the send queue drains; Listen/SynSent go straight to Closed
+    let deadline = crate::time::UPTIME_MS.load(Ordering::Relaxed) + LINGER_MS;
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        LINGER.lock().push((stack, gen, h, deadline));
+    });
+}
+
+/// Remove lingering sockets of `stack`/`gen` that have finished (or run out of time). Entries of a
+/// dead generation are dropped: their whole SocketSet went with the link.
+fn reap_lingering(stack: NetStack, gen: u64, sockets: &mut SocketSet<'static>) {
+    use smoltcp::socket::tcp::State;
+    let now = crate::time::UPTIME_MS.load(Ordering::Relaxed);
+    let mine: Vec<(NetStack, u64, SocketHandle, u64)> =
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut q = LINGER.lock();
+            if q.is_empty() {
+                return Vec::new();
+            }
+            let mut mine = Vec::new();
+            q.retain(|e| {
+                if e.0 != stack { return true; }
+                if e.1 == gen { mine.push(*e); }
+                false // ours (handled below) or a dead generation (dropped)
+            });
+            mine
+        });
+    if mine.is_empty() {
+        return;
+    }
+    let mut keep = Vec::new();
+    for e in mine {
+        let s = sockets.get_mut::<smoltcp::socket::tcp::Socket>(e.2);
+        if matches!(s.state(), State::Closed | State::TimeWait) || now >= e.3 {
+            s.abort();
+            sockets.remove(e.2);
+        } else {
+            keep.push(e);
+        }
+    }
+    if !keep.is_empty() {
+        x86_64::instructions::interrupts::without_interrupts(|| LINGER.lock().extend(keep));
     }
 }
 
