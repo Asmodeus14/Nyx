@@ -39,7 +39,10 @@ TIMEOUT=${NYX_SELFTEST_TIMEOUT:-150}
 ALL_CASES="B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14 C01 L01 M01 M02 M03 M04 P01 P02"
 # P01 (M1-T5 AC3): a deliberate kernel fatal must stop every other core. Judged here, from serial.
 P01_CORES=4   # -smp 4 in tools/qemu-smoke.sh
-P01_WAIT=${NYX_SELFTEST_P01_WAIT:-30}   # seconds QEMU keeps running, to see whether APs stay quiet
+# Seconds QEMU runs in total, to see whether the APs stay quiet after the fatal. The window counts
+# from BOOT, so it must cover the boot too: at 30 it ended while the initrd was still unpacking
+# (log stops at "[ENTITY] Seed forged"), the fatal never happened, and P01 read "no fatal report".
+P01_WAIT=${NYX_SELFTEST_P01_WAIT:-$TIMEOUT}
 CASES=${NYX_SELFTEST_CASES:-$ALL_CASES}
 
 die() { echo "[selftest] ✗ $*" >&2; exit 2; }
