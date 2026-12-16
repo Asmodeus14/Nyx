@@ -1,4 +1,5 @@
 # Committed count for tools/uaccess-ratchet.sh. It may only go DOWN.
 # Before M1-T6 (master 6c7576a): 109 (is_valid_user_ptr( 78 + from_raw_parts 31).
 # After M1-T6: 102.
-102
+# After K3/K4 cleanup (clock_gettime, nanosleep, wifi 545/546 → uaccess): 97.
+97

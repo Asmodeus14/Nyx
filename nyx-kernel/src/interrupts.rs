@@ -5572,8 +5572,6 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
 
         228 => { // SYS_CLOCK_GETTIME(clockid, *timespec{tv_sec:i64, tv_nsec:i64})
             let clockid = arg1 as i32;
-            let ts_ptr = arg2 as *mut i64;
-            if !is_valid_user_ptr(ts_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
             let (sec, nsec) = match clockid {
                 // CLOCK_REALTIME, plus whatever correction `time sync` established (syscall 550).
                 0 => (
@@ -5586,14 +5584,15 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     ((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as i64)
                 }
             };
-            unsafe { *ts_ptr = sec; *ts_ptr.add(1) = nsec; }
-            frame.rax = 0;
+            frame.rax = if crate::uaccess::write_user(arg2, &[sec, nsec]) { 0 } else { EFAULT as u64 };
         },
 
         35 | 230 => { // SYS_NANOSLEEP(*req,*rem) / SYS_CLOCK_NANOSLEEP(clockid,flags,*req,*rem)
-            let req_ptr = (if id == 35 { arg1 } else { arg3 }) as *const i64;
-            if !is_valid_user_ptr(req_ptr as *const u8, 16) { frame.rax = EFAULT as u64; return; }
-            let (sec, nsec) = unsafe { (*req_ptr, *req_ptr.add(1)) };
+            let req_addr = if id == 35 { arg1 } else { arg3 };
+            let [sec, nsec]: [i64; 2] = match crate::uaccess::read_user(req_addr) {
+                Some(v) => v,
+                None => { frame.rax = EFAULT as u64; return; }
+            };
             // Round up to whole milliseconds (the scheduler's tick granularity).
             let ms = (sec.max(0) as u64) * 1000 + ((nsec.max(0) as u64) + 999_999) / 1_000_000;
             if ms > 0 {
@@ -7099,17 +7098,18 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
         // 545: sys_wifi_connect(ssid_ptr, ssid_len, psk_ptr, psk_len) -> LinkState (see nyx_api).
         // Blocks for the full association + 4-way handshake + DHCP exchange (several seconds).
         545 => {
-            // Validate only non-empty buffers: an open network legitimately passes a zero-length
-            // passphrase, and is_valid_user_ptr rejects (null, 0) — which would refuse the join for
-            // entirely the wrong reason.
-            let ssid_ok = arg2 == 0 || is_valid_user_ptr(arg1 as *const u8, arg2 as usize);
-            let psk_ok  = arg4 == 0 || is_valid_user_ptr(arg3 as *const u8, arg4 as usize);
-            if ssid_ok && psk_ok
-                && crate::drivers::net::wifi_radio_on()
+            // An open network legitimately passes a zero-length passphrase; user_bytes accepts
+            // (null, 0) as an empty buffer, so that join is not refused for the wrong reason.
+            // Copied into the kernel up front: the join runs with interrupts on for ~10 s, and a
+            // slice over user memory could be unmapped by a sibling thread meanwhile.
+            let ssid = if arg2 > 64 { None } else { crate::uaccess::user_bytes(arg1, arg2 as usize) };
+            let psk  = if arg4 > 128 { None } else { crate::uaccess::user_bytes(arg3, arg4 as usize) };
+            if let (Some(ssid), Some(psk)) = (ssid, psk) {
+              if crate::drivers::net::wifi_radio_on()
                 && crate::drivers::net::wifi_try_begin()
-            {
-                let ssid = unsafe { core::slice::from_raw_parts(arg1 as *const u8, arg2 as usize) };
-                let psk  = unsafe { core::slice::from_raw_parts(arg3 as *const u8, arg4 as usize) };
+              {
+                let ssid: &[u8] = &ssid;
+                let psk: &[u8] = &psk;
                 // ~10 s of association, 4-way handshake and DHCP. Interrupts stay ON throughout, so
                 // the desktop keeps redrawing and the thermal governor keeps running while we join.
                 unsafe { x86_64::instructions::interrupts::enable(); }
@@ -7129,6 +7129,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 unsafe { x86_64::instructions::interrupts::disable(); }
                 crate::drivers::net::wifi_end();
+              }
             }
             frame.rax = crate::drivers::net::wifi_cached_state() as u64;
         }
@@ -7139,10 +7140,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // The tray polls this every second. Snapshot only — see 544.
             let out = arg1 as *mut u8;
             let snap = crate::drivers::net::WIFI_SNAPSHOT.lock();
-            if snap.present && is_valid_user_ptr(out as *const u8, snap.status.len()) {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(snap.status.as_ptr(), out, snap.status.len())
-                };
+            if snap.present && unsafe {
+                crate::uaccess::copy_to_user(out as u64, snap.status.as_ptr(), snap.status.len())
+            }.is_ok() {
                 frame.rax = 0;
             } else {
                 frame.rax = (-1i64) as u64;
