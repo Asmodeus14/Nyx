@@ -353,6 +353,100 @@ pub fn publish_wifi_snapshot(w: &crate::drivers::net::iwlwifi::IntelWifiDriver) 
 pub enum NetStack {
     Wired,
     Wifi,
+    /// K3: 127.0.0.0/8. In-memory, always up. See `LOOPBACK`.
+    Loopback,
+}
+
+// ============================================================================
+// K3: the loopback stack (127.0.0.1).
+// ============================================================================
+//
+// A third smoltcp interface over smoltcp's in-memory `Loopback` device, so programs can talk to
+// themselves over TCP/UDP: Ladybird's TestLibCoreStream (TCPServer/UDPServer on 127.0.0.1), local
+// test servers, WebDriver. Without it a connect to 127.0.0.1 went out the real NIC and was refused.
+//
+// A socket starts in `active_stack()` like any other and is MOVED here the first time it binds,
+// connects or sends to a 127.x address (`move_to_loopback` in interrupts.rs) — the destination is
+// not known at socket() time. A listener on 0.0.0.0 stays on the real link (a limitation: Linux
+// would accept loopback connections on it too).
+//
+// One lock for the whole stack (device + interface + set), always taken MASKED, like the wired
+// stack: it is reached from syscalls at IF=0 and from the idle task, and is never held across a
+// yield. Created lazily on first use.
+
+/// Everything the loopback stack owns, behind one lock.
+pub struct LoopStack {
+    dev: smoltcp::phy::Loopback,
+    iface: Interface,
+    sockets: SocketSet<'static>,
+}
+
+static LOOPBACK: Mutex<Option<LoopStack>> = Mutex::new(None);
+
+fn new_loop_stack() -> LoopStack {
+    use smoltcp::iface::Config;
+    use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
+    // Ethernet medium, exactly as smoltcp's own loopback example: ARP for 127.0.0.1 goes out the
+    // loopback "wire" and is answered by this same interface.
+    let mut dev = smoltcp::phy::Loopback::new(smoltcp::phy::Medium::Ethernet);
+    let mut config = Config::new();
+    config.random_seed = crate::random::seed_u64();
+    config.hardware_addr = Some(HardwareAddress::Ethernet(EthernetAddress([0x02, 0, 0, 0, 0, 0x01])));
+    let mut iface = Interface::new(config, &mut dev);
+    iface.update_ip_addrs(|addrs| {
+        let _ = addrs.push(IpCidr::new(IpAddress::v4(127, 0, 0, 1), 8));
+    });
+    LoopStack { dev, iface, sockets: SocketSet::new(alloc::vec![]) }
+}
+
+/// Run `f` on the loopback stack, creating it on first use. Masked; never blocks on anything else.
+fn with_loopback<R>(f: impl FnOnce(&mut LoopStack) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut g = LOOPBACK.lock();
+        if g.is_none() {
+            *g = Some(new_loop_stack());
+        }
+        f(g.as_mut().unwrap())
+    })
+}
+
+/// Drive the loopback stack until it is quiet. One `poll` moves each frame one hop (a SYN is sent
+/// on one poll and received on the next), so it is repeated, bounded, until nothing changes.
+pub fn poll_loopback() {
+    // Nothing to do (and nothing to allocate) until some socket has used it.
+    if x86_64::instructions::interrupts::without_interrupts(|| LOOPBACK.lock().is_none()) {
+        return;
+    }
+    with_loopback(|l| {
+        for kind in take_reaps(NetStack::Loopback, 0) {
+            free_in_loopback(l, &kind);
+        }
+        loop_poll_until_quiet(l);
+    });
+}
+
+fn loop_poll_until_quiet(l: &mut LoopStack) {
+    let now = Instant::from_millis(crate::time::UPTIME_MS.load(Ordering::Relaxed) as i64);
+    for _ in 0..16 {
+        if !l.iface.poll(now, &mut l.dev, &mut l.sockets) {
+            break;
+        }
+    }
+}
+
+/// Free a loopback socket GRACEFULLY. `free_in` aborts and removes in one step, so nothing it had
+/// queued is ever sent — on a real link the idle poller has usually flushed by then, but on
+/// loopback nothing runs between a program's last write() and its close(). Ladybird's
+/// tcp_socket_write (write, close, then the server reads) hung forever on exactly that: the data
+/// and the RST both died with the socket. So: deliver what is queued, send a FIN instead of an RST,
+/// deliver that, and only then remove. The peer gets every byte and then EOF, as on Linux.
+fn free_in_loopback(l: &mut LoopStack, kind: &crate::scheduler::SocketKind) {
+    if let crate::scheduler::SocketKind::Tcp(h) = *kind {
+        loop_poll_until_quiet(l);
+        l.sockets.get_mut::<smoltcp::socket::tcp::Socket>(h).close();
+        loop_poll_until_quiet(l);
+    }
+    free_in(&mut l.sockets, kind);
 }
 
 /// True once `init_wifi_iface` has published an interface. A lock-free flag rather than probing
@@ -386,6 +480,7 @@ pub fn stack_alive(stack: NetStack, gen: u64) -> bool {
     match stack {
         NetStack::Wired => true,
         NetStack::Wifi => WIFI_IFACE_UP.load(Ordering::Relaxed) && wifi_iface_gen() == gen,
+        NetStack::Loopback => true,
     }
 }
 
@@ -406,6 +501,7 @@ pub fn with_stack<R>(
     f: impl FnOnce(&mut SocketSet<'static>, &mut Interface) -> R,
 ) -> Option<R> {
     match stack {
+        NetStack::Loopback => Some(with_loopback(|l| f(&mut l.sockets, &mut l.iface))),
         NetStack::Wired => x86_64::instructions::interrupts::without_interrupts(|| {
             let mut iface_lock = NET_IFACE.lock();
             let mut sockets_lock = GLOBAL_SOCKETS.lock();
@@ -452,6 +548,7 @@ pub fn with_sockets<R>(
     f: impl FnOnce(&mut SocketSet<'static>) -> R,
 ) -> Option<R> {
     match stack {
+        NetStack::Loopback => Some(with_loopback(|l| f(&mut l.sockets))),
         NetStack::Wired => x86_64::instructions::interrupts::without_interrupts(|| {
             let mut sockets_lock = GLOBAL_SOCKETS.lock();
             if sockets_lock.is_none() {
@@ -483,6 +580,7 @@ pub fn poll_stack(stack: NetStack) {
     match stack {
         NetStack::Wired => poll_network(),
         NetStack::Wifi => poll_wifi(),
+        NetStack::Loopback => poll_loopback(),
     }
 }
 
@@ -496,6 +594,7 @@ pub fn poll_stack(stack: NetStack) {
 /// the holder is the preemptible idle task and waiting at IF=0 would deadlock outright.
 pub fn dns_handle(stack: NetStack) -> Option<SocketHandle> {
     match stack {
+        NetStack::Loopback => None, // K3: no resolver on 127.0.0.1; lookups use a real link
         NetStack::Wired => {
             x86_64::instructions::interrupts::without_interrupts(|| *DNS_HANDLE.lock())
         }
@@ -532,6 +631,8 @@ static REAP_QUEUE: Mutex<Vec<(NetStack, u64, crate::scheduler::SocketKind)>> = M
 /// its holder is never preemptible and the wait is bounded.
 pub fn destroy_socket_deferred(stack: NetStack, gen: u64, kind: crate::scheduler::SocketKind) {
     let done = match stack {
+        // Masked and bounded, like the wired set: free it now.
+        NetStack::Loopback => with_loopback(|l| { free_in_loopback(l, &kind); true }),
         NetStack::Wired => x86_64::instructions::interrupts::without_interrupts(|| {
             match GLOBAL_SOCKETS.lock().as_mut() {
                 Some(s) => {
@@ -593,6 +694,13 @@ fn free_in(sockets: &mut SocketSet<'static>, kind: &crate::scheduler::SocketKind
 
 /// Free any deferred sockets belonging to `stack`. Called by the pollers with `sockets` already held.
 fn drain_reaps(stack: NetStack, gen: u64, sockets: &mut SocketSet<'static>) {
+    for kind in take_reaps(stack, gen).iter() {
+        free_in(sockets, kind);
+    }
+}
+
+/// Remove and return the queued reaps belonging to `stack`/`gen` (dropping stale generations).
+fn take_reaps(stack: NetStack, gen: u64) -> Vec<crate::scheduler::SocketKind> {
     // Masked and bounded: this lock is reached from process teardown at IF=0 as well as from here,
     // so it must never be held across a preemption point (the WIFI_SNAPSHOT discipline).
     let mine = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -615,9 +723,7 @@ fn drain_reaps(stack: NetStack, gen: u64, sockets: &mut SocketSet<'static>) {
         *q = keep;
         mine
     });
-    for (_, _, kind) in mine.iter() {
-        free_in(sockets, kind);
-    }
+    mine.into_iter().map(|(_, _, kind)| kind).collect()
 }
 
 /// Bring the WiFi link up as an IP interface.
@@ -940,6 +1046,10 @@ pub fn poll_network() {
     // polls, and each poll is now bounded (WIFI_RX_BUDGET frames) so a beacon flood cannot stretch
     // one masked section.
     x86_64::instructions::interrupts::without_interrupts(poll_wifi);
+
+    // K3: the loopback stack has no interrupt to drive it; the idle task's poll is its heartbeat
+    // (TCP retransmits, a FIN nobody is waiting on). Masked inside, bounded, a no-op until used.
+    poll_loopback();
 }
 
 /// The most received frames one masked `poll_wifi` hands to smoltcp. The rest wait for the next

@@ -710,7 +710,7 @@ fn release_fd_table(
 unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) {
     // Pass 1: find which stacks back these descriptors. `poll_stack` has to run BEFORE readiness is
     // sampled, and exactly once per pass — never per fd.
-    let (mut wired, mut wifi) = (false, false);
+    let (mut wired, mut wifi, mut lo) = (false, false, false);
     {
         let percpu = crate::percpu::current();
         let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
@@ -727,12 +727,14 @@ unsafe fn sample_readiness(fds: &[i32], out: &mut [Option<(bool, bool, bool)>]) 
                 match m.lock().stack {
                     crate::drivers::net::NetStack::Wired => wired = true,
                     crate::drivers::net::NetStack::Wifi => wifi = true,
+                    crate::drivers::net::NetStack::Loopback => lo = true, // K3
                 }
             }
         }
     }
     if wired { crate::drivers::net::poll_stack(crate::drivers::net::NetStack::Wired); }
     if wifi { crate::drivers::net::poll_stack(crate::drivers::net::NetStack::Wifi); }
+    if lo { crate::drivers::net::poll_stack(crate::drivers::net::NetStack::Loopback); }
 
     // Pass 2: sample under a fresh short borrow. Nothing here yields.
     let percpu = crate::percpu::current();
@@ -799,11 +801,27 @@ fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
             (has_data || hup, !hup, hup)
         }
 
+        // K4: a listener is READABLE while a connection waits to be accepted — that is how
+        // LocalServer's notifier knows to call accept(). An unconnected socket is neither.
+        FileDescriptor::UnixSocket(s) => match &s.lock().listener {
+            Some(l) => (!l.backlog.lock().is_empty(), false, false),
+            None => (false, false, false),
+        },
+
         FileDescriptor::Socket(sock_mtx) => {
-            let (kind, stack, gen) = {
+            let (kind, stack, gen, pool) = {
                 let s = sock_mtx.lock();
-                (s.kind.clone(), s.stack, s.gen)
+                (s.kind.clone(), s.stack, s.gen, s.listen_pool.clone())
             };
+            // K4c: a TCP LISTENER is readable while a connection is ready to accept. Its own
+            // handle is never connected (it sits Closed), and the arm below would read that as
+            // "refused" — readable+HUP forever — so it must not be consulted at all.
+            if !pool.is_empty() {
+                let ready = crate::drivers::net::with_sockets(stack, gen, |set| {
+                    pool.iter().any(|&h| tcp_acceptable(set.get_mut::<smoltcp::socket::tcp::Socket>(h).state()))
+                }).unwrap_or(false);
+                return (ready, false, false);
+            }
             let r = match kind {
                 SocketKind::Udp(h) => crate::drivers::net::with_sockets(stack, gen, |set| {
                     let s = set.get_mut::<smoltcp::socket::udp::Socket>(h);
@@ -3151,7 +3169,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     const S_IFSOCK: u32 = 0o140000;
                     const S_IFIFO: u32 = 0o010000;
                     let kind = match other {
-                        FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. } => S_IFSOCK,
+                        FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. } | FileDescriptor::UnixSocket(_) => S_IFSOCK,
                         FileDescriptor::EventFd(_) => 0, // Linux: an anon inode, no type bits
                         _ => S_IFIFO,
                     };
@@ -3654,6 +3672,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
         44 => frame.rax = sys_sendto(arg1 as usize, arg2, arg3 as usize, arg4, arg5, arg6) as u64, // SYS_SENDTO
         45 => frame.rax = sys_recvfrom(arg1 as usize, arg2, arg3 as usize, arg4, arg5, arg6) as u64, // SYS_RECVFROM
         49 => frame.rax = sys_bind(arg1 as usize, arg2, arg3 as usize) as u64, // SYS_BIND
+        50 => frame.rax = sys_listen(arg1 as usize, arg2 as i32 as i64) as u64, // SYS_LISTEN (K4)
+        43 => frame.rax = sys_accept4(arg1 as usize, arg2, arg3, 0) as u64, // SYS_ACCEPT (K4)
+        288 => frame.rax = sys_accept4(arg1 as usize, arg2, arg3, arg4) as u64, // SYS_ACCEPT4 (K4)
 
         56 => { // SYS_CLONE(flags, child_stack, ptid, ctid, tls)
             // What musl's pthread_create issues. Nyx already HAS threads (syscall 58) and already
@@ -4840,6 +4861,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         if data.len() + len > 65507 { frame.rax = EMSGSIZE as u64; return; }
                         match crate::uaccess::user_bytes(base, len) { Some(b) => data.extend_from_slice(&b), None => { frame.rax = EFAULT as u64; return; } }
                     }
+                    // K3: to 127.x, from the loopback stack (moved first, then re-read).
+                    let r = route_loopback_fd(fd, dest.addr);
+                    if r != 0 { frame.rax = r as u64; return; }
                     let (_keep, stack, gen, handle, _nb, _t) = match udp_of(fd) { Some(u) => u, None => { frame.rax = EBADF as u64; return; } };
                     frame.rax = udp_send_datagram(stack, gen, handle, &data, dest) as u64;
                 }
@@ -5040,7 +5064,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
             if curr_idx >= percpu.scheduler.tasks.len() || fd >= FD_MAX { frame.rax = EBADF as u64; return; }
             let target = match &fd_snapshot(&percpu.scheduler.tasks[curr_idx], (fd) as usize) {
-                Some(d @ (FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. })) => d.clone(),
+                Some(d @ (FileDescriptor::Socket(_) | FileDescriptor::UnixStream { .. } | FileDescriptor::UnixSocket(_))) => d.clone(),
                 Some(_) => { frame.rax = ENOTSOCK as u64; return; }
                 None => { frame.rax = EBADF as u64; return; }
             };
@@ -5117,7 +5141,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     FileDescriptor::Socket(m) => match m.lock().kind { SocketKind::Tcp(_) => 32768, SocketKind::Udp(_) => 2048 },
                     _ => 262144,
                 },
-                (SOL_SOCKET, SO_ACCEPTCONN) => 0,
+                (SOL_SOCKET, SO_ACCEPTCONN) => match &target {
+                    FileDescriptor::UnixSocket(s) => s.lock().listener.is_some() as i32,
+                    FileDescriptor::Socket(m) => !m.lock().listen_pool.is_empty() as i32,
+                    _ => 0,
+                },
                 (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
                     let ms = inet.as_ref().map_or(0, |m| m.lock().timeout_ms);
                     if room < 16 { frame.rax = EINVAL as u64; return; }
@@ -5152,8 +5180,20 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let room = match crate::uaccess::read_user::<u32>(arg3) { Some(r) => r as usize, None => { frame.rax = EFAULT as u64; return; } };
             // The address is built in a local buffer, then truncated to the caller's room, with
             // the FULL length reported, as POSIX specifies.
-            let mut addr = [0u8; 16];
+            let mut addr = [0u8; 112];
             let full: usize = match &target {
+                FileDescriptor::UnixSocket(s) => {
+                    // Unconnected: no peer. Our own name is the bound path (NUL-terminated for a
+                    // path, exact bytes for an abstract name), or just the family if unbound.
+                    if id == 52 { frame.rax = ENOTCONN as u64; return; }
+                    addr[0..2].copy_from_slice(&1u16.to_ne_bytes());
+                    let s = s.lock();
+                    let p = &s.sun_path[..s.sun_path.len().min(108)];
+                    addr[2..2 + p.len()].copy_from_slice(p);
+                    if p.is_empty() { 2 }
+                    else if p[0] == 0 { 2 + p.len() }
+                    else { (2 + p.len() + 1).min(110) }
+                }
                 FileDescriptor::UnixStream { tx, .. } => {
                     // An unnamed socketpair end: just the family.
                     if id == 52 && alloc::sync::Arc::strong_count(tx) <= 2 { frame.rax = ENOTCONN as u64; return; }
@@ -8217,6 +8257,7 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                 return bytes_read as isize;
             },
             FileDescriptor::PipeWrite(_) => return EBADF as isize,
+            FileDescriptor::UnixSocket(_) => return EINVAL as isize, // K4: unconnected; Linux says EINVAL for a read (ENOTCONN for a write)
             FileDescriptor::UnixStream { rx, .. } => {
                 // read()/recv() have nowhere to put descriptors, so a batch attached to these bytes
                 // is dropped (closed), which is what Linux does without a control buffer. Dropped
@@ -8390,6 +8431,7 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
                 return len as isize;
             },
             FileDescriptor::PipeRead(_) => return EBADF as isize,
+            FileDescriptor::UnixSocket(_) => return ENOTCONN as isize, // K4: not connected yet
             FileDescriptor::UnixStream { tx, .. } => {
                 // A write with no reader left should be EPIPE (and SIGPIPE) on a real system.
                 // Reported as EPIPE rather than silently succeeding, because an IPC peer that
@@ -8535,13 +8577,82 @@ fn sys_recvfrom(fd: usize, buf: u64, len: usize, flags: u64, addr: u64, addrlen:
 /// client talks to a resolver); without one it falls back to the connected peer, which is
 /// write(). Everything else is plain write().
 fn sys_sendto(fd: usize, buf: u64, len: usize, _flags: u64, addr: u64, addrlen: u64) -> isize {
-    let (_keep, stack, gen, handle, _nb, _t) = match udp_of(fd) {
-        Some(u) if addr != 0 => u,
-        _ => return sys_write_internal(fd, buf as *const u8, len),
-    };
+    if udp_of(fd).is_none() || addr == 0 {
+        return sys_write_internal(fd, buf as *const u8, len);
+    }
     let dest = match read_sockaddr_in(addr, addrlen as usize) { Ok(e) => e, Err(e) => return e as isize };
+    // K3: a datagram to 127.x is sent from the loopback stack. Re-read the socket afterwards.
+    let r = route_loopback_fd(fd, dest.addr);
+    if r != 0 { return r as isize; }
+    let (_keep, stack, gen, handle, _nb, _t) = match udp_of(fd) {
+        Some(u) => u,
+        None => return EBADF as isize,
+    };
     let data = match crate::uaccess::user_bytes(buf, len) { Some(d) => d, None => return EFAULT as isize };
     udp_send_datagram(stack, gen, handle, &data, dest)
+}
+
+// ===================== K3: routing sockets onto the loopback stack =====================
+
+/// 127.0.0.0/8.
+fn is_loopback_addr(a: smoltcp::wire::IpAddress) -> bool {
+    let smoltcp::wire::IpAddress::Ipv4(v4) = a;
+    v4.as_bytes()[0] == 127
+}
+
+/// Move a socket into the loopback stack (K3). A socket is created in the real link's stack
+/// before anyone knows where it will talk to, so the first bind/connect/sendto naming a 127.x
+/// address replaces its smoltcp handle with a fresh one in the loopback set. Only a socket that
+/// has not started anything can move: a listener or a TCP connection already under way stays put.
+/// Returns 0 or an errno.
+fn move_to_loopback(m: &Arc<Mutex<KernelSocket>>) -> i64 {
+    use crate::drivers::net::NetStack;
+    let (kind, stack, gen, port, listening) = {
+        let k = m.lock();
+        (k.kind.clone(), k.stack, k.gen, k.local_port, !k.listen_pool.is_empty())
+    };
+    if stack == NetStack::Loopback { return 0; }
+    if listening { return EINVAL; }
+    if let SocketKind::Tcp(h) = kind {
+        let st = crate::drivers::net::with_sockets(stack, gen, |s| s.get_mut::<smoltcp::socket::tcp::Socket>(h).state());
+        if !matches!(st, None | Some(smoltcp::socket::tcp::State::Closed)) { return -106; } // EISCONN
+    }
+    // Same buffer sizes as sys_socket. A UDP socket keeps its port (bind may change it next).
+    let fresh = crate::drivers::net::with_sockets(NetStack::Loopback, 0, |set| match kind {
+        SocketKind::Tcp(_) => {
+            let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+            let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+            SocketKind::Tcp(set.add(smoltcp::socket::tcp::Socket::new(rx, tx)))
+        }
+        SocketKind::Udp(_) => {
+            let rx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
+            let tx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
+            let mut s = smoltcp::socket::udp::Socket::new(rx, tx);
+            let _ = s.bind(port);
+            SocketKind::Udp(set.add(s))
+        }
+    });
+    let fresh = match fresh { Some(f) => f, None => return ENOMEM };
+    let old = {
+        let mut k = m.lock();
+        let old = core::mem::replace(&mut k.kind, fresh);
+        k.stack = NetStack::Loopback;
+        k.gen = 0;
+        old
+    };
+    destroy_socket(stack, gen, old);
+    0
+}
+
+/// `move_to_loopback` for the socket at `fd`, when `dest` is a loopback address. 0 otherwise.
+fn route_loopback_fd(fd: usize, dest: smoltcp::wire::IpAddress) -> i64 {
+    if !is_loopback_addr(dest) { return 0; }
+    let table = match current_fd_table() { Some(t) => t, None => return 0 };
+    let snap = if fd < FD_MAX { table.lock()[fd].clone() } else { None };
+    match snap {
+        Some(FileDescriptor::Socket(m)) => move_to_loopback(&m),
+        _ => 0,
+    }
 }
 
 /// Queue ONE datagram on a UDP socket and put it on the wire. Shared by sendto and sendmsg.
@@ -8563,22 +8674,34 @@ fn udp_send_datagram(
 }
 
 /// bind(2). A UDP socket is re-bound to the requested port (port 0 keeps its ephemeral one) and,
-/// for a non-zero address, that address. A TCP socket records the port its connect() will use;
-/// there is no listen/accept yet, so that is all a TCP bind can mean here.
+/// for a non-zero address, that address. A TCP socket records its port: the one connect() uses, or
+/// the one listen() (K4c) builds its accept pool on. AF_UNIX goes to unix_bind (K4).
 ///
 /// Known limit: a port another process already holds is not detected (smoltcp would deliver to
 /// whichever socket it finds first); Linux would say EADDRINUSE.
 fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
-    let ep = match read_sockaddr_in(addr, addrlen) { Ok(e) => e, Err(e) => return e };
     if KERNEL_CR3.load(Ordering::Relaxed) == 0 || GsBase::read().as_u64() == 0 { return EBADF; }
     let percpu = crate::percpu::current();
     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
     if curr_idx >= percpu.scheduler.tasks.len() { return EBADF; }
-    let m = match fd_snapshot(&percpu.scheduler.tasks[curr_idx], fd) {
+    let snap = fd_snapshot(&percpu.scheduler.tasks[curr_idx], fd);
+    // K4: an AF_UNIX socket takes a sockaddr_un, so it is routed BEFORE the sockaddr_in parse.
+    match &snap {
+        Some(FileDescriptor::UnixSocket(s)) => return unix_bind(s, addr, addrlen),
+        Some(FileDescriptor::UnixStream { .. }) => return EINVAL,
+        _ => {}
+    }
+    let ep = match read_sockaddr_in(addr, addrlen) { Ok(e) => e, Err(e) => return e };
+    let m = match snap {
         Some(FileDescriptor::Socket(m)) => m,
         Some(_) => return ENOTSOCK,
         None => return EBADF,
     };
+    // K3: binding to 127.x puts the socket in the loopback stack (before kind/stack are read).
+    if is_loopback_addr(ep.addr) {
+        let r = move_to_loopback(&m);
+        if r != 0 { return r; }
+    }
     // Identity copied out, mutex released, THEN the socket set: never hold a KernelSocket's mutex
     // across with_sockets.
     let (kind, stack, gen, cur_port) = { let k = m.lock(); (k.kind.clone(), k.stack, k.gen, k.local_port) };
@@ -8599,6 +8722,376 @@ fn sys_bind(fd: usize, addr: u64, addrlen: usize) -> i64 {
             }
         }
         SocketKind::Tcp(_) => { m.lock().local_port = port; 0 }
+    }
+}
+
+// ===================== K4: AF_UNIX bind / listen / connect / accept =====================
+
+/// Every LISTENING unix socket, by name. Weak: the listener lives exactly as long as its
+/// descriptors do, and a dead entry is simply overwritten by the next bind/listen of that name.
+/// IrqMutex because syscalls run with IF=0 (see the lock-discipline memory); never held across a
+/// yield, a VFS call or another lock.
+static UNIX_NAMES: crate::irq_mutex::IrqMutex<
+    alloc::collections::BTreeMap<alloc::vec::Vec<u8>, alloc::sync::Weak<crate::scheduler::UnixListener>>,
+> = crate::irq_mutex::IrqMutex::new(alloc::collections::BTreeMap::new());
+
+/// A parsed `sockaddr_un`.
+enum UnixName {
+    /// A filesystem name, resolved to an absolute path.
+    Path(alloc::string::String),
+    /// Linux's abstract namespace (`sun_path[0] == 0`): the bytes after the NUL, no file.
+    Abstract(alloc::vec::Vec<u8>),
+}
+
+impl UnixName {
+    /// The registry key. A leading NUL separates the two namespaces: no absolute path starts with
+    /// one.
+    fn key(&self) -> alloc::vec::Vec<u8> {
+        match self {
+            UnixName::Path(p) => p.as_bytes().to_vec(),
+            UnixName::Abstract(b) => { let mut k = alloc::vec![0u8]; k.extend_from_slice(b); k }
+        }
+    }
+}
+
+/// Copy in and parse a `sockaddr_un` (family 1, then up to 108 bytes of `sun_path`). Err(errno).
+fn read_sockaddr_un(addr: u64, len: usize) -> Result<(UnixName, alloc::vec::Vec<u8>), i64> {
+    const AF_UNIX: u16 = 1;
+    if len < 3 || len > 110 { return Err(EINVAL); }
+    let raw = crate::uaccess::user_bytes(addr, len).ok_or(EFAULT)?;
+    if u16::from_ne_bytes([raw[0], raw[1]]) != AF_UNIX { return Err(EAFNOSUPPORT); }
+    let path = &raw[2..];
+    if path[0] == 0 {
+        // Abstract: EVERY byte up to addrlen is the name, embedded NULs included (Linux).
+        return Ok((UnixName::Abstract(path[1..].to_vec()), path.to_vec()));
+    }
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    let s = core::str::from_utf8(&path[..end]).map_err(|_| EINVAL)?;
+    let abs = unsafe { resolve_at(AT_FDCWD, s) }.ok_or(EBADF)?;
+    Ok((UnixName::Path(abs), path[..end].to_vec()))
+}
+
+/// The calling task's descriptor table, or None before there is one.
+fn current_fd_table() -> Option<alloc::sync::Arc<crate::process::FdLock>> {
+    if KERNEL_CR3.load(Ordering::Relaxed) == 0 || GsBase::read().as_u64() == 0 { return None; }
+    let percpu = crate::percpu::current();
+    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+    percpu.scheduler.tasks.get(curr_idx).map(|t| t.fd_table.clone())
+}
+
+/// bind(2) for AF_UNIX. A path name CREATES a file at that path, as Linux does, because callers
+/// treat it as one: Ladybird's `create_ipc_socket` checks `exists` + `remove`s a stale name first,
+/// and BrowserProcess `MUST(remove(...))`s it on exit — that MUST would abort without a file.
+/// (It is a regular empty file here, not an S_IFSOCK inode; nothing found so far checks.)
+fn unix_bind(sock: &alloc::sync::Arc<spin::Mutex<crate::scheduler::UnixSocket>>, addr: u64, len: usize) -> i64 {
+    if sock.lock().name.is_some() { return EINVAL; } // already bound
+    let (name, sun_path) = match read_sockaddr_un(addr, len) { Ok(n) => n, Err(e) => return e };
+    let key = name.key();
+    match &name {
+        UnixName::Path(p) => {
+            // Linux: an existing name of ANY kind is EADDRINUSE (stale sockets included — which
+            // is why every server unlinks first).
+            if crate::vfs::VFS.stat(p).is_some() { return EADDRINUSE; }
+            if !crate::vfs::VFS.create_file(p) { return ENOENT; } // no such directory
+        }
+        UnixName::Abstract(_) => {
+            let live = UNIX_NAMES.lock().get(&key).map_or(false, |w| w.strong_count() > 0);
+            if live { return EADDRINUSE; }
+        }
+    }
+    let mut s = sock.lock();
+    s.name = Some(key);
+    s.sun_path = sun_path;
+    0
+}
+
+/// listen(2) for AF_UNIX. Publishes the name; from here on `connect` can find it.
+fn unix_listen(sock: &alloc::sync::Arc<spin::Mutex<crate::scheduler::UnixSocket>>, backlog: i64) -> i64 {
+    use crate::scheduler::UnixListener;
+    let max = backlog.clamp(1, 4096) as usize;
+    let mut s = sock.lock();
+    if let Some(l) = &s.listener {
+        l.max.store(max, Ordering::Relaxed); // listen() again just changes the backlog
+        return 0;
+    }
+    // Linux autobinds an unnamed socket to a fresh abstract name. Nothing can connect to it
+    // without getsockname, but listen must not fail.
+    if s.name.is_none() {
+        static AUTOBIND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        let n = AUTOBIND.fetch_add(1, Ordering::Relaxed);
+        let mut path = alloc::vec![0u8];
+        path.extend_from_slice(alloc::format!("{:05x}", n).as_bytes());
+        s.name = Some(path.clone());
+        s.sun_path = path;
+    }
+    let key = s.name.clone().unwrap();
+    let l = alloc::sync::Arc::new(UnixListener {
+        backlog: spin::Mutex::new(alloc::collections::VecDeque::new()),
+        max: core::sync::atomic::AtomicUsize::new(max),
+    });
+    {
+        let mut names = UNIX_NAMES.lock();
+        if names.get(&key).map_or(false, |w| w.strong_count() > 0) { return EADDRINUSE; }
+        names.insert(key, alloc::sync::Arc::downgrade(&l));
+    }
+    s.listener = Some(l);
+    0
+}
+
+/// connect(2) for AF_UNIX: find the listener, build a connected pair, queue the server's end on
+/// the listener and turn THIS descriptor into the client's end.
+///
+/// A full backlog waits for room (EAGAIN if non-blocking), as Linux does for a stream socket.
+fn unix_connect(fd: usize, sock: &alloc::sync::Arc<spin::Mutex<crate::scheduler::UnixSocket>>, addr: u64, len: usize) -> i64 {
+    if sock.lock().listener.is_some() { return EINVAL; }
+    let (name, _) = match read_sockaddr_un(addr, len) { Ok(n) => n, Err(e) => return e };
+    let key = name.key();
+    let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+    let l = loop {
+        // ★ A path name must still EXIST: unlinking a socket's file makes it unreachable on
+        // Linux even while the server lives (and is how a server "hides" itself). Checked first,
+        // outside the registry lock — the VFS takes its own.
+        if let UnixName::Path(p) = &name {
+            if crate::vfs::VFS.stat(p).is_none() { return ENOENT; }
+        }
+        let l = UNIX_NAMES.lock().get(&key).and_then(|w| w.upgrade());
+        let l = match l { Some(l) => l, None => return ECONNREFUSED };
+        // `<=`, not `<`: Linux's unix_recvq_full is `queue > max`, so it holds max + 1.
+        if l.backlog.lock().len() <= l.max.load(Ordering::Relaxed) { break l; }
+        drop(l);
+        if table.lock().is_nonblock(fd) { return EAGAIN; }
+        if unsafe { signal_would_interrupt() } { return EINTR; }
+        unsafe { readiness_yield(); }
+    };
+
+    let q_a = alloc::sync::Arc::new(spin::Mutex::new(crate::scheduler::UnixQueue::new()));
+    let q_b = alloc::sync::Arc::new(spin::Mutex::new(crate::scheduler::UnixQueue::new()));
+    {
+        let mut t = table.lock();
+        // The slot must still be THIS socket: a racing close/dup2 wins, and nothing is queued.
+        match &t[fd] {
+            Some(FileDescriptor::UnixSocket(cur)) if alloc::sync::Arc::ptr_eq(cur, sock) => {}
+            _ => return EBADF,
+        }
+        // Replaced in place: the cloexec/nonblock bits are per SLOT, so they carry over.
+        t[fd] = Some(FileDescriptor::UnixStream { rx: q_a.clone(), tx: q_b.clone() });
+    }
+    l.backlog.lock().push_back((q_b, q_a));
+    0
+}
+
+/// accept4(2) for AF_UNIX. The new descriptor is a `UnixStream`; its peer address is unnamed
+/// (just the family), which is what Linux reports for a client that never bound.
+fn unix_accept(fd: usize, l: &alloc::sync::Arc<crate::scheduler::UnixListener>, addr: u64, addrlen: u64, flags: u64) -> i64 {
+    const SOCK_NONBLOCK: u64 = 0x800;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return EINVAL; }
+    let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+    loop {
+        let next = l.backlog.lock().pop_front();
+        if let Some((rx, tx)) = next {
+            let mut t = table.lock();
+            let slot = match t.free_slot(3) {
+                Some(s) => s,
+                None => {
+                    drop(t);
+                    l.backlog.lock().push_front((rx, tx)); // still pending for a later accept
+                    return EMFILE;
+                }
+            };
+            t[slot] = Some(FileDescriptor::UnixStream { rx, tx });
+            t.set_cloexec(slot, flags & SOCK_CLOEXEC != 0);
+            t.set_nonblock(slot, flags & SOCK_NONBLOCK != 0);
+            drop(t);
+            if addr != 0 && addrlen != 0 {
+                if let Some(room) = crate::uaccess::read_user::<u32>(addrlen) {
+                    let fam = 1u16.to_ne_bytes();
+                    let n = (room as usize).min(2);
+                    let _ = unsafe { crate::uaccess::copy_to_user(addr, fam.as_ptr(), n) };
+                    crate::uaccess::write_user(addrlen, &2u32);
+                }
+            }
+            return slot as i64;
+        }
+        if table.lock().is_nonblock(fd) { return EAGAIN; }
+        if unsafe { signal_would_interrupt() } { return EINTR; }
+        unsafe { readiness_yield(); }
+    }
+}
+
+/// listen(2). AF_UNIX only so far (K4b); TCP listen is K4c.
+fn sys_listen(fd: usize, backlog: i64) -> i64 {
+    let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+    let snap = if fd < FD_MAX { table.lock()[fd].clone() } else { None };
+    match snap {
+        Some(FileDescriptor::UnixSocket(s)) => unix_listen(&s, backlog),
+        Some(FileDescriptor::Socket(m)) => sys_tcp_listen(&m, backlog),
+        Some(FileDescriptor::UnixStream { .. }) => EINVAL, // already connected
+        Some(_) => ENOTSOCK,
+        None => EBADF,
+    }
+}
+
+/// accept(2) / accept4(2).
+fn sys_accept4(fd: usize, addr: u64, addrlen: u64, flags: u64) -> i64 {
+    let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+    let snap = if fd < FD_MAX { table.lock()[fd].clone() } else { None };
+    drop(table);
+    match snap {
+        Some(FileDescriptor::UnixSocket(s)) => {
+            let l = s.lock().listener.clone();
+            match l { Some(l) => unix_accept(fd, &l, addr, addrlen, flags), None => EINVAL }
+        }
+        Some(FileDescriptor::Socket(m)) => sys_tcp_accept(fd, &m, addr, addrlen, flags),
+        Some(FileDescriptor::UnixStream { .. }) => EINVAL,
+        Some(_) => ENOTSOCK,
+        None => EBADF,
+    }
+}
+
+/// socket(AF_UNIX, SOCK_STREAM[|NONBLOCK|CLOEXEC]). Only streams exist (as for socketpair).
+fn unix_socket(typ: u64) -> i64 {
+    const SOCK_NONBLOCK: u64 = 0x800;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    const SOCK_STREAM: u64 = 1;
+    if typ & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != SOCK_STREAM { return ESOCKTNOSUPPORT; }
+    let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+    let mut t = table.lock();
+    let slot = match t.free_slot(3) { Some(s) => s, None => return EMFILE };
+    t[slot] = Some(FileDescriptor::UnixSocket(alloc::sync::Arc::new(spin::Mutex::new(
+        crate::scheduler::UnixSocket { name: None, sun_path: alloc::vec::Vec::new(), listener: None },
+    ))));
+    t.set_cloexec(slot, typ & SOCK_CLOEXEC != 0);
+    t.set_nonblock(slot, typ & SOCK_NONBLOCK != 0);
+    slot as i64
+}
+
+/// Can a pool socket in this state be handed out by accept()? Established, or already half-closed
+/// by a peer that connected, sent and hung up before we got to it (its data is still readable).
+fn tcp_acceptable(s: smoltcp::socket::tcp::State) -> bool {
+    use smoltcp::socket::tcp::State;
+    matches!(s, State::Established | State::CloseWait)
+}
+
+/// Most connections one TCP listener holds ready at once. Each pool socket owns 64 KiB of
+/// buffers, and the kernel heap is 64 MiB, so listen(fd, 128) must not mean 128 of them.
+const TCP_LISTEN_POOL_MAX: usize = 4;
+
+/// One fresh smoltcp TCP socket in `listen(port)`, or None if smoltcp refuses (port 0).
+fn new_tcp_listener(set: &mut smoltcp::iface::SocketSet<'static>, port: u16) -> Option<smoltcp::iface::SocketHandle> {
+    let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+    let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+    let mut s = smoltcp::socket::tcp::Socket::new(rx, tx);
+    if s.listen(port).is_err() { return None; }
+    Some(set.add(s))
+}
+
+/// Serialises accept() scans: the scan picks an established pool socket and the swap that hands
+/// it out happens after the socket-set lock is released, so two concurrent accepts on one listener
+/// could otherwise both take the same handle (two descriptors, one smoltcp socket, a double free).
+/// Lock order: this, then the socket set. Never the reverse.
+static TCP_ACCEPT_LOCK: crate::irq_mutex::IrqMutex<()> = crate::irq_mutex::IrqMutex::new(());
+
+/// listen(2) for TCP (K4c): build the accept pool on the bound port.
+fn sys_tcp_listen(m: &Arc<Mutex<KernelSocket>>, backlog: i64) -> i64 {
+    let (kind, stack, gen, port, listening) = {
+        let k = m.lock();
+        (k.kind.clone(), k.stack, k.gen, k.local_port, !k.listen_pool.is_empty())
+    };
+    if !matches!(kind, SocketKind::Tcp(_)) { return EOPNOTSUPP; } // UDP cannot listen
+    if listening { return 0; } // listen() again only changes the backlog
+    let n = (backlog.max(1) as usize).min(TCP_LISTEN_POOL_MAX);
+    let pool = crate::drivers::net::with_sockets(stack, gen, |set| {
+        let mut v = alloc::vec::Vec::new();
+        for _ in 0..n {
+            match new_tcp_listener(set, port) { Some(h) => v.push(h), None => break }
+        }
+        if v.len() < n {
+            for h in v.drain(..) { set.remove(h); }
+        }
+        v
+    });
+    match pool {
+        Some(v) if !v.is_empty() => { m.lock().listen_pool = v; 0 }
+        Some(_) => EINVAL,
+        None => EBADF, // the stack is gone
+    }
+}
+
+/// accept4(2) for TCP (K4c).
+fn sys_tcp_accept(fd: usize, m: &Arc<Mutex<KernelSocket>>, addr: u64, addrlen: u64, flags: u64) -> i64 {
+    const SOCK_NONBLOCK: u64 = 0x800;
+    const SOCK_CLOEXEC: u64 = 0x80000;
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 { return EINVAL; }
+    let _ = fd;
+    loop {
+        let (stack, gen, port, pool, nonblock) = {
+            let k = m.lock();
+            (k.stack, k.gen, k.local_port, k.listen_pool.clone(), k.non_blocking)
+        };
+        if pool.is_empty() { return EINVAL; } // not listening
+        crate::drivers::net::poll_stack(stack);
+
+        let taken = {
+            let _g = TCP_ACCEPT_LOCK.lock();
+            let found = crate::drivers::net::with_sockets(stack, gen, |set| {
+                for &h in &pool {
+                    let st = set.get_mut::<smoltcp::socket::tcp::Socket>(h).state();
+                    if tcp_acceptable(st) {
+                        let remote = set.get_mut::<smoltcp::socket::tcp::Socket>(h).remote_endpoint();
+                        let fresh = new_tcp_listener(set, port);
+                        return Some((h, remote, fresh));
+                    }
+                    if st == smoltcp::socket::tcp::State::Closed {
+                        // A pool socket whose connection was reset before accept: listen again.
+                        let _ = set.get_mut::<smoltcp::socket::tcp::Socket>(h).listen(port);
+                    }
+                }
+                None
+            }).flatten();
+            if let Some((h, _, fresh)) = &found {
+                // Swap under the accept lock: the handed-out handle leaves the pool before anyone
+                // else can scan it. (The KernelSocket mutex is taken AFTER the set lock is gone.)
+                let mut k = m.lock();
+                k.listen_pool.retain(|x| x != h);
+                if let Some(f) = fresh { k.listen_pool.push(*f); }
+            }
+            found
+        };
+
+        if let Some((h, remote, _)) = taken {
+            let ks = KernelSocket {
+                kind: SocketKind::Tcp(h), local_port: port, remote,
+                non_blocking: flags & SOCK_NONBLOCK != 0, stack, gen,
+                timeout_ms: 0, torn_down: false, listen_pool: alloc::vec::Vec::new(),
+            };
+            let table = match current_fd_table() { Some(t) => t, None => return EBADF };
+            let mut t = table.lock();
+            let slot = match t.free_slot(3) {
+                Some(s) => s,
+                None => return EMFILE, // ks drops here: Drop queues the connection's teardown
+            };
+            t[slot] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
+            t.set_cloexec(slot, flags & SOCK_CLOEXEC != 0);
+            t.set_nonblock(slot, flags & SOCK_NONBLOCK != 0);
+            drop(t);
+            if addr != 0 && addrlen != 0 {
+                if let (Some(room), Some(r)) = (crate::uaccess::read_user::<u32>(addrlen), remote) {
+                    let mut sa = [0u8; 16];
+                    sa[0..2].copy_from_slice(&2u16.to_ne_bytes()); // AF_INET
+                    sa[2..4].copy_from_slice(&r.port.to_be_bytes());
+                    let smoltcp::wire::IpAddress::Ipv4(v4) = r.addr;
+                    sa[4..8].copy_from_slice(v4.as_bytes());
+                    let n = (room as usize).min(16);
+                    let _ = unsafe { crate::uaccess::copy_to_user(addr, sa.as_ptr(), n) };
+                    crate::uaccess::write_user(addrlen, &16u32);
+                }
+            }
+            return slot as i64;
+        }
+        if nonblock { return EAGAIN; }
+        if unsafe { signal_would_interrupt() } { return EINTR; }
+        unsafe { readiness_yield(); }
     }
 }
 
@@ -8797,6 +9290,8 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
     // AF_INET(2) is what the stack below actually implements; AF_UNIX(1) has no named sockets
     // here, so it is refused and callers are expected to use socketpair(2), which does exist.
     const AF_INET: u64 = 2;
+    const AF_UNIX: u64 = 1;
+    if _domain == AF_UNIX { return unix_socket(_typ); }
     if _domain != AF_INET { return EAFNOSUPPORT; }
 
     // Route to whichever stack actually has a link. Chosen ONCE, here, and remembered on the socket:
@@ -8860,6 +9355,7 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
                     non_blocking: is_non_blocking, stack, gen,
                     timeout_ms: 0, // block forever until userspace asks otherwise (syscall 549)
                     torn_down: false,
+                    listen_pool: alloc::vec::Vec::new(),
                 };
                 t[i] = Some(FileDescriptor::Socket(Arc::new(Mutex::new(ks))));
                 t.set_cloexec(i, cloexec);
@@ -8880,8 +9376,18 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
 /// `connect(fd, addr, len, timeout_ms)`. `timeout_ms == 0` keeps the historic 10 s default, so
 /// callers that predate the argument are unaffected.
 pub extern "C" fn sys_connect(fd: usize, addr_ptr: *const u8, addr_len: usize, timeout_ms: u64) -> i64 {
-    if addr_len < 16 || !is_valid_user_ptr(addr_ptr, addr_len) { return EFAULT; }
     if KERNEL_CR3.load(Ordering::Relaxed) == 0 { return EBADF; }
+    // K4: AF_UNIX first — a sockaddr_un may well be shorter than the 16 bytes checked below.
+    if let Some(table) = current_fd_table() {
+        let snap = if fd < FD_MAX { table.lock()[fd].clone() } else { None };
+        drop(table);
+        match &snap {
+            Some(FileDescriptor::UnixSocket(s)) => return unix_connect(fd, s, addr_ptr as u64, addr_len),
+            Some(FileDescriptor::UnixStream { .. }) => return -106, // EISCONN
+            _ => {}
+        }
+    }
+    if addr_len < 16 || !is_valid_user_ptr(addr_ptr, addr_len) { return EFAULT; }
     
     let percpu = crate::percpu::current();
     let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
@@ -8898,6 +9404,12 @@ pub extern "C" fn sys_connect(fd: usize, addr_ptr: *const u8, addr_len: usize, t
     
     // B4: cloned out — the connect wait below yields.
     if let Some(FileDescriptor::Socket(sock_mtx)) = &fd_snapshot(task, fd) {
+        // K3: a peer on 127.x is reached through the loopback stack. Moved BEFORE the socket's
+        // kind/stack are read below.
+        if ip[0] == 127 {
+            let r = move_to_loopback(sock_mtx);
+            if r != 0 { return r; }
+        }
         let mut sock = sock_mtx.lock();
         let addr = IpAddress::Ipv4(Ipv4Address::new(ip[0], ip[1], ip[2], ip[3]));
         sock.remote = Some(IpEndpoint::new(addr, port));

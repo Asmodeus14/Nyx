@@ -61,8 +61,10 @@ syscall. There is **no timer-driven poll and no NIC interrupt driving the stack*
 | ICMP | ✅ | `socket-icmp` compiled in; no userspace ping command |
 | DHCPv4 | ⚠️ | two clients, see §5 |
 | Routing | ✅ | default route from DHCP, both stacks |
-| UDP | ✅ | `bind`, `sendto`/`recvfrom`, blocking recv honouring `SO_RCVTIMEO`/`MSG_DONTWAIT`/`SOCK_NONBLOCK`, `EDESTADDRREQ` unaddressed (task 8, `tests/helloc/udpprobe.c`). No loopback; `bind` does not detect a port held by another socket |
-| TCP | ✅ | smoltcp; client only |
+| UDP | ✅ | `bind`, `sendto`/`recvfrom`, blocking recv honouring `SO_RCVTIMEO`/`MSG_DONTWAIT`/`SOCK_NONBLOCK`, `EDESTADDRREQ` unaddressed (task 8, `tests/helloc/udpprobe.c`). `bind` does not detect a port held by another socket |
+| TCP | ✅ | smoltcp; client, and server since K4: `listen`/`accept4` over a pool of ≤4 listening sockets per listener (`tests/helloc/tcplisten.c`) |
+| Loopback | ✅ | K3: a third smoltcp interface (127.0.0.1/8, in-memory). A socket moves to it on its first bind/connect/sendto to 127.x; a listener on 0.0.0.0 stays on the real link only. Closing a loopback TCP socket flushes and sends FIN, not RST (`tests/helloc/loopprobe.c`) |
+| AF_UNIX | ✅ | `socketpair`, and since K4 named sockets: `bind` (path or abstract), `listen`, `connect`, `accept4` (`tests/helloc/listenprobe.c`) |
 | DNS | ⚠️ | A records only, see §6 |
 | TLS 1.3 + 1.2 | ✅ | full verification, no bypass — see §4 |
 | HTTP/1.1 | ✅ | GET, headers-only, chunked, gzip, redirects |

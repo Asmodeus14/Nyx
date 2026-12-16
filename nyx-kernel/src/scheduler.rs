@@ -76,6 +76,13 @@ pub struct KernelSocket {
     /// stack handle for freeing, so `Drop` does not free it a second time. A double free is not
     /// harmless: the handle may already belong to a NEW socket by then.
     pub torn_down: bool,
+    /// K4c: a LISTENING TCP socket's accept pool — smoltcp sockets all in `listen(local_port)`.
+    /// smoltcp has no accept queue: one socket takes one connection. `accept` hands out an
+    /// established one and puts a fresh listener in its slot. Empty = not listening.
+    ///
+    /// Freed by `Drop` UNCONDITIONALLY (the `torn_down` paths only free `kind`), so every way a
+    /// listener can die — close, exit, exec, dup2 over it — releases the pool too.
+    pub listen_pool: alloc::vec::Vec<smoltcp::iface::SocketHandle>,
 }
 
 impl Drop for KernelSocket {
@@ -89,6 +96,9 @@ impl Drop for KernelSocket {
     fn drop(&mut self) {
         if !self.torn_down {
             crate::drivers::net::queue_socket_reap(self.stack, self.gen, self.kind.clone());
+        }
+        for h in self.listen_pool.drain(..) {
+            crate::drivers::net::queue_socket_reap(self.stack, self.gen, SocketKind::Tcp(h));
         }
     }
 }
@@ -113,6 +123,8 @@ pub enum FileDescriptor {
         rx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
         tx: alloc::sync::Arc<spin::Mutex<UnixQueue>>,
     },
+    /// An unconnected `socket(AF_UNIX)`: unbound, bound, or listening (K4). See `UnixSocket`.
+    UnixSocket(alloc::sync::Arc<spin::Mutex<UnixSocket>>),
     /// `memfd_create`: anonymous memory with a file descriptor, so it can be sized (ftruncate),
     /// mapped MAP_SHARED, and handed to another process over a socket (B1). Ladybird's
     /// Core::AnonymousBuffer: every shared bitmap between its processes is one.
@@ -307,6 +319,39 @@ impl UnixQueue {
         self.head += take as u64;
         (data, batch)
     }
+}
+
+/// The two queues of one AF_UNIX connection, seen from ONE end: `(rx, tx)`. The other end holds
+/// the same pair swapped, exactly as `socketpair` builds it.
+pub type UnixEnds = (
+    alloc::sync::Arc<spin::Mutex<UnixQueue>>,
+    alloc::sync::Arc<spin::Mutex<UnixQueue>>,
+);
+
+/// An AF_UNIX stream socket that is NOT connected (K4): what `socket(AF_UNIX, SOCK_STREAM)`
+/// returns. `bind` names it, `listen` makes it a listener. A successful `connect` REPLACES the
+/// descriptor with a `UnixStream`, so a connected unix socket is always a `UnixStream` — every
+/// read/write/poll/SCM_RIGHTS path already handles that.
+///
+/// Needed by Ladybird's `Core::LocalServer` (the browser's single-instance socket, WebDriver) and
+/// by TestLibCoreStream, which VERIFY-aborted on `listen` returning ENOSYS.
+pub struct UnixSocket {
+    /// The registry key this socket is bound to (`unix_name_key`), once bound.
+    pub name: Option<alloc::vec::Vec<u8>>,
+    /// For `getsockname`: the sockaddr_un path bytes exactly as bound (abstract: leading NUL).
+    pub sun_path: alloc::vec::Vec<u8>,
+    pub listener: Option<alloc::sync::Arc<UnixListener>>,
+}
+
+/// The accept queue of a listening unix socket. `connect` builds a connected pair, keeps one end
+/// and pushes the other here; `accept` pops it into a new descriptor.
+///
+/// A connection still queued when the listener goes away is dropped with it, so its client sees
+/// HUP/EOF — the peer-gone rule (`Arc::strong_count(tx)`) needs nothing extra.
+pub struct UnixListener {
+    pub backlog: spin::Mutex<alloc::collections::VecDeque<UnixEnds>>,
+    /// listen(2)'s backlog argument, clamped to at least 1.
+    pub max: core::sync::atomic::AtomicUsize,
 }
 
 pub fn generate_pid() -> u64 {
