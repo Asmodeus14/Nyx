@@ -40,6 +40,23 @@ tests/helloc/cpptest
 tests/helloc/cxxtest
 tests/helloc/eventloop
 tests/helloc/nostdlib_rt.o
+# Built probe binaries (tests/helloc/build.sh); the .c sources are tracked.
+tests/helloc/deps1
+tests/helloc/execprobe
+tests/helloc/fdpass
+tests/helloc/fdshare
+tests/helloc/ladyprep
+tests/helloc/lazyprobe
+tests/helloc/lbweb
+tests/helloc/listenprobe
+tests/helloc/loopprobe
+tests/helloc/nyxtc
+tests/helloc/rustffi
+tests/helloc/shmprobe
+tests/helloc/sysprobe
+tests/helloc/tcplisten
+tests/helloc/threadgrp
+tests/helloc/udpprobe
 
 # Python bytecode
 __pycache__/
