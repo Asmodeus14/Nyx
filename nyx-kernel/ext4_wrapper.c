@@ -242,6 +242,11 @@ int nyx_fs_rename(const char* path, const char* new_path) {
     return ext4_frename(path, new_path) == EOK ? 1 : 0;
 }
 
+// Hard link: a second directory entry for the inode at `path` (lwext4 refuses directories).
+int nyx_fs_link(const char* path, const char* new_path) {
+    return ext4_flink(path, new_path) == EOK ? 1 : 0;
+}
+
 int nyx_fs_symlink(const char* target, const char* path) {
     return ext4_fsymlink(target, path) == EOK ? 1 : 0;
 }

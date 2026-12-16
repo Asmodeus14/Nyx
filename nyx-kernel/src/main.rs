@@ -45,6 +45,7 @@ pub mod drivers;
 pub mod fs;
 pub mod vfs;
 pub mod tmpfs;
+pub mod inotify;
 pub mod process;
 pub mod gui;
 pub mod mouse;

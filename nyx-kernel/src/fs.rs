@@ -147,6 +147,7 @@ extern "C" {
     fn nyx_fs_remove_dir(path: *const u8) -> i32;
     fn nyx_fs_rename(path: *const u8, new_path: *const u8) -> i32;
     fn nyx_fs_symlink(target: *const u8, path: *const u8) -> i32;
+    fn nyx_fs_link(path: *const u8, new_path: *const u8) -> i32;
     fn nyx_fs_readlink(path: *const u8, buf: *mut u8, bufsize: usize, out_len: *mut usize) -> i32;
     fn nyx_fs_truncate(path: *const u8, size: u64) -> i32;
     
@@ -309,6 +310,12 @@ impl crate::vfs::FileSystem for NvmeLwExt4Fs {
         let c_from = to_c_path(from);
         let c_to = to_c_path(to);
         if unsafe { nyx_fs_rename(c_from.as_ptr(), c_to.as_ptr()) == 1 } { Ok(()) } else { Err(FsError::IoError) }
+    }
+
+    fn link(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        let c_from = to_c_path(from);
+        let c_to = to_c_path(to);
+        if unsafe { nyx_fs_link(c_from.as_ptr(), c_to.as_ptr()) == 1 } { Ok(()) } else { Err(FsError::IoError) }
     }
 
     fn symlink(&mut self, target: &str, path: &str) -> Result<(), FsError> {

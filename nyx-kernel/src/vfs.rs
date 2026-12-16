@@ -89,6 +89,8 @@ pub trait FileSystem: Send + Sync {
     fn remove_dir(&mut self, _path: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn rename(&mut self, _from: &str, _to: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn symlink(&mut self, _target: &str, _path: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
+    /// Hard link `to` → the file at `from`. Unsupported by default (link(2) says EPERM for that).
+    fn link(&mut self, _from: &str, _to: &str) -> Result<(), FsError> { Err(FsError::Unsupported) }
     fn readlink(&self, _path: &str) -> Result<String, FsError> { Err(FsError::Unsupported) }
     /// Set a regular file's length: shrink, or grow with zeros.
     fn truncate(&mut self, _path: &str, _size: u64) -> Result<(), FsError> { Err(FsError::Unsupported) }
@@ -300,44 +302,45 @@ impl VirtualFileSystem {
         Some(String::from(path))
     }
     
+    // Every mutation below reports to inotify AFTER it succeeds and after the mount lock is
+    // released (`crate::inotify::notify`; one atomic load when nothing is watched).
+
     pub fn create_dir(&self, path: &str) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.create_dir(&rel_path).is_ok();
-            }
-        }
-        false
+        let ok = self.with_driver(path, |d, rel| d.create_dir(rel).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Create, true); }
+        ok
     }
 
     pub fn create_file(&self, path: &str) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.create_file(&rel_path).is_ok();
-            }
-        }
-        false
+        let ok = self.with_driver(path, |d, rel| d.create_file(rel).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Create, false); }
+        ok
     }
 
     pub fn write_file(&self, path: &str, buf: &[u8]) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.write_file(&rel_path, 0, buf).is_ok();
-            }
+        let existed = self.stat(path).is_some();
+        let ok = self.with_driver(path, |d, rel| d.write_file(rel, 0, buf).is_ok());
+        if ok {
+            if !existed { crate::inotify::notify(path, crate::inotify::Change::Create, false); }
+            crate::inotify::notify(path, crate::inotify::Change::Modify, false);
         }
-        false
+        ok
     }
-    
+
     pub fn delete_file(&self, path: &str) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.delete_file(&rel_path).is_ok();
-            }
+        let ok = self.with_driver(path, |d, rel| d.delete_file(rel).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Delete, false); }
+        ok
+    }
+
+    /// Run `f` on the driver mounted under `path` with the path relative to it. False if no mount.
+    fn with_driver(&self, path: &str, f: impl FnOnce(&mut Box<dyn FileSystem>, &str) -> bool) -> bool {
+        let Some((mount_point, rel_path)) = self.resolve_mount(path) else { return false };
+        let mut mounts = self.mounts.lock();
+        match mounts.get_mut(&mount_point) {
+            Some(driver) => f(driver, &rel_path),
+            None => false,
         }
-        false
     }
 
     // --- Phase 1 (POSIX floor) ---
@@ -369,13 +372,9 @@ impl VirtualFileSystem {
     /// `ext4_fremove` fails on a directory, so routing rmdir through it would have reported failure
     /// for the correct case and never removed anything.
     pub fn remove_dir(&self, path: &str) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.remove_dir(&rel_path).is_ok();
-            }
-        }
-        false
+        let ok = self.with_driver(path, |d, rel| d.remove_dir(rel).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Delete, true); }
+        ok
     }
 
     /// Rename within a single mount. **Cross-mount renames are refused**, not silently turned into
@@ -386,23 +385,47 @@ impl VirtualFileSystem {
         let (to_mount, to_rel) = match self.resolve_mount(to) { Some(v) => v, None => return false };
         if from_mount != to_mount { return false; }
 
-        let mut mounts = self.mounts.lock();
-        if let Some(driver) = mounts.get_mut(&from_mount) {
-            return driver.rename(&from_rel, &to_rel).is_ok();
+        let is_dir = self.stat(from).map_or(false, |s| s.is_dir());
+        let ok = {
+            let mut mounts = self.mounts.lock();
+            match mounts.get_mut(&from_mount) {
+                Some(driver) => driver.rename(&from_rel, &to_rel).is_ok(),
+                None => false,
+            }
+        };
+        if ok {
+            let c = crate::inotify::rename_cookie();
+            crate::inotify::notify(from, crate::inotify::Change::MovedFrom(c), is_dir);
+            crate::inotify::notify(to, crate::inotify::Change::MovedTo(c), is_dir);
         }
-        false
+        ok
+    }
+
+    /// Hard link within one mount. Err(EXDEV) across mounts, Err(EPERM) on a driver without hard
+    /// links (tmpfs), Err(EIO) if the driver refused.
+    pub fn link(&self, from: &str, to: &str) -> Result<(), i64> {
+        let (from_mount, from_rel) = self.resolve_mount(from).ok_or(-2i64)?; // ENOENT
+        let (to_mount, to_rel) = self.resolve_mount(to).ok_or(-2i64)?;
+        if from_mount != to_mount { return Err(-18); } // EXDEV
+        let r = self.mounts.lock().get_mut(&from_mount).map(|d| d.link(&from_rel, &to_rel));
+        match r {
+            Some(Ok(())) => {
+                crate::inotify::notify(to, crate::inotify::Change::Create, false);
+                crate::inotify::notify(from, crate::inotify::Change::Attrib, false); // link count
+                Ok(())
+            }
+            Some(Err(FsError::Unsupported)) => Err(-1), // EPERM
+            Some(Err(_)) => Err(-5),                     // EIO
+            None => Err(-2),
+        }
     }
 
     /// Create a symlink at `path` pointing at `target`. `target` is stored verbatim (it may be
     /// relative, and it need not exist), so only `path` is resolved to a mount.
     pub fn symlink(&self, target: &str, path: &str) -> bool {
-        if let Some((mount_point, rel_path)) = self.resolve_mount(path) {
-            let mut mounts = self.mounts.lock();
-            if let Some(driver) = mounts.get_mut(&mount_point) {
-                return driver.symlink(target, &rel_path).is_ok();
-            }
-        }
-        false
+        let ok = self.with_driver(path, |d, rel| d.symlink(target, rel).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Create, false); }
+        ok
     }
 
     /// The target text of the symlink at `path`, verbatim. `None` if it is missing, not a link, or
@@ -417,10 +440,9 @@ impl VirtualFileSystem {
     /// truncate(2): set the length of the regular file at `path`. False on a missing file or a
     /// driver without truncate.
     pub fn truncate(&self, path: &str, size: u64) -> bool {
-        let Some((mount_point, rel_path)) = self.resolve_mount(path) else { return false };
-        let mut mounts = self.mounts.lock();
-        let Some(driver) = mounts.get_mut(&mount_point) else { return false };
-        driver.truncate(&rel_path, size).is_ok()
+        let ok = self.with_driver(path, |d, rel| d.truncate(rel, size).is_ok());
+        if ok { crate::inotify::notify(path, crate::inotify::Change::Modify, false); }
+        ok
     }
 }
 
@@ -463,6 +485,8 @@ impl OpenFile {
             if let Some(driver) = mounts.get_mut(&mount_point) {
                 if let Ok(bytes_written) = driver.write_file(&rel_path, *off, buf) {
                     *off += bytes_written;
+                    drop(mounts);
+                    if bytes_written > 0 { crate::inotify::notify(&self.path, crate::inotify::Change::Modify, false); }
                     return bytes_written;
                 }
             }
@@ -495,6 +519,8 @@ impl OpenFile {
             let mut mounts = VFS.mounts.lock();
             if let Some(driver) = mounts.get_mut(&mount_point) {
                 if let Ok(n) = driver.write_file(&rel_path, off, buf) {
+                    drop(mounts);
+                    if n > 0 { crate::inotify::notify(&self.path, crate::inotify::Change::Modify, false); }
                     return n;
                 }
             }

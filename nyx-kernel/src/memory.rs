@@ -714,6 +714,75 @@ pub fn reserve_user_pages(start: u64, num_pages: usize, write: bool, exec: bool,
     Ok(())
 }
 
+/// Protection of one user page in the CURRENT address space, committed or reserved:
+/// `Some((write, exec, none))`, or None if nothing user-owned is there. For mremap, which extends
+/// a mapping with the permissions it already has.
+pub fn user_page_prot(vaddr: u64) -> Option<(bool, bool, bool)> {
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    let _lock = MEMORY_MANAGER.lock();
+    let e = unsafe { *pte_slot(cr3, vaddr & !0xFFF)? };
+    if e & PTE_USER == 0 { return None; }
+    if is_lazy(e) {
+        return Some((e & PTE_WRITABLE != 0, e & PTE_NX == 0, e & PTE_LAZY_NONE != 0));
+    }
+    if e & PTE_PRESENT == 0 { return None; }
+    // A CoW page is writable as far as the program is concerned (the copy is deferred).
+    Some((e & (PTE_WRITABLE | PTE_COW) != 0, e & PTE_NX == 0, false))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MoveError {
+    /// A source page is not mapped (Linux mremap: EFAULT).
+    Hole,
+    /// A source page is SHM / framebuffer / MMIO: registered by its address elsewhere, not movable.
+    Pinned,
+    /// Part of the destination is in use.
+    Occupied,
+    /// No frame for a page table.
+    NoMemory,
+}
+
+/// Move `num_pages` of user mappings from `old` to `new` in the CURRENT address space by moving
+/// their page-table entries: frames, reference counts, CoW state and untouched (lazy)
+/// reservations all go along unchanged, so nothing is copied or committed. All-or-nothing: every
+/// check happens before the first entry moves. The ranges must not overlap. For mremap.
+pub fn move_user_pages(old: u64, new: u64, num_pages: usize) -> Result<(), MoveError> {
+    let cr3 = x86_64::registers::control::Cr3::read().0.start_address().as_u64();
+    {
+        let mut lock = MEMORY_MANAGER.lock();
+        let system = lock.as_mut().ok_or(MoveError::NoMemory)?;
+        unsafe {
+            for i in 0..num_pages as u64 {
+                let e = match pte_slot(cr3, old + i * 4096) { Some(p) => *p, None => return Err(MoveError::Hole) };
+                if e & PTE_USER == 0 || (!is_lazy(e) && e & PTE_PRESENT == 0) { return Err(MoveError::Hole); }
+                if !is_lazy(e) && e & (PTE_SHARED | PTE_PCD) != 0 { return Err(MoveError::Pinned); }
+                if let Some(p) = pte_slot(cr3, new + i * 4096) {
+                    if *p != 0 { return Err(MoveError::Occupied); }
+                }
+            }
+            // Create every destination table first, so the move itself cannot fail halfway.
+            for i in 0..num_pages as u64 {
+                ensure_slot(system, cr3, new + i * 4096).map_err(|e| match e {
+                    ReserveError::Occupied => MoveError::Occupied,
+                    ReserveError::NoMemory => MoveError::NoMemory,
+                })?;
+            }
+            for i in 0..num_pages as u64 {
+                let (src, dst) = (old + i * 4096, new + i * 4096);
+                let from = pte_slot(cr3, src).unwrap();
+                let to = pte_slot(cr3, dst).unwrap();
+                *to = *from;
+                *from = 0;
+                core::arch::asm!("invlpg [{}]", in(reg) src, options(nostack));
+            }
+        }
+    }
+    // Other cores may hold the old translations. No frame is freed here, so a missed ack cannot
+    // corrupt anything: the frame still belongs to this process, it just moved address.
+    let _ = crate::tlb::shootdown(cr3, old, num_pages as u64);
+    Ok(())
+}
+
 /// What `populate_lazy` found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LazyFault {

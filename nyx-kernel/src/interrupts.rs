@@ -2765,6 +2765,103 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             } else { frame.rax = EBADF as u64; }
         },
         
+        25 => { // SYS_MREMAP(old, old_len, new_len, flags, new_addr)
+            // musl's malloc grows and shrinks large (mmap'd) blocks with mremap(MREMAP_MAYMOVE)
+            // and fell back to malloc+memcpy+free on the ENOSYS this used to return. Pages are
+            // MOVED, never copied (memory::move_user_pages): frames, CoW state and untouched lazy
+            // reservations travel as they are, and the old range is left unmapped.
+            //   shrink             unmap the tail, same address
+            //   grow               extend in place if the pages after it are free, else (MAYMOVE)
+            //                      move to a fresh range and reserve the extension there
+            //   MREMAP_FIXED       move to exactly new_addr, replacing what was there
+            // Not supported: MREMAP_DONTUNMAP, and old_len == 0 (the shared-mapping duplicate
+            // trick) — both EINVAL. SHM / framebuffer / MMIO pages refuse to move (EINVAL).
+            const MREMAP_MAYMOVE: u64 = 1;
+            const MREMAP_FIXED: u64 = 2;
+            let (old, old_len, new_len, flags, new_addr) = (arg1, arg2, arg3, arg4, arg5);
+            let pages = |n: u64| (n.saturating_add(0xFFF) / 0x1000) as usize;
+            let (oldp, newp) = (pages(old_len), pages(new_len));
+            let in_user = |a: u64, n: usize| a >= 0x1000 && a & 0xFFF == 0
+                && a.checked_add(n as u64 * 0x1000).map_or(false, |e| e <= crate::uaccess::USER_TOP);
+            if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0
+                || (flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0)
+                || oldp == 0 || newp == 0
+                || new_len > crate::memory::MAX_RESERVE
+                || !in_user(old, oldp)
+            {
+                frame.rax = EINVAL as u64; return;
+            }
+            let move_err = |e: crate::memory::MoveError| match e {
+                crate::memory::MoveError::Hole => EFAULT,
+                crate::memory::MoveError::Pinned => EINVAL,
+                crate::memory::MoveError::Occupied | crate::memory::MoveError::NoMemory => ENOMEM,
+            } as u64;
+            // The permissions an extension gets: those of the mapping's last page.
+            let prot = match crate::memory::user_page_prot(old + (oldp as u64 - 1) * 0x1000) {
+                Some(p) => p,
+                None => { frame.rax = EFAULT as u64; return; }
+            };
+            let keep = oldp.min(newp);
+
+            if flags & MREMAP_FIXED != 0 {
+                if !in_user(new_addr, newp) { frame.rax = EINVAL as u64; return; }
+                let (a0, a1, b0, b1) = (old, old + oldp as u64 * 0x1000, new_addr, new_addr + newp as u64 * 0x1000);
+                if a0 < b1 && b0 < a1 { frame.rax = EINVAL as u64; return; } // overlapping ranges
+                crate::memory::unmap_user_pages(new_addr, newp);
+                if let Err(e) = crate::memory::move_user_pages(old, new_addr, keep) { frame.rax = move_err(e); return; }
+                if newp > keep {
+                    let _ = crate::memory::reserve_user_pages(new_addr + keep as u64 * 0x1000, newp - keep, prot.0, prot.1, prot.2);
+                }
+                if oldp > keep { crate::memory::unmap_user_pages(old + keep as u64 * 0x1000, oldp - keep); }
+                frame.rax = new_addr;
+                return;
+            }
+            if newp <= oldp {
+                if newp < oldp { crate::memory::unmap_user_pages(old + newp as u64 * 0x1000, oldp - newp); }
+                frame.rax = old;
+                return;
+            }
+            // Grow in place?
+            let tail = old + oldp as u64 * 0x1000;
+            if in_user(tail, newp - oldp)
+                && crate::memory::reserve_user_pages(tail, newp - oldp, prot.0, prot.1, prot.2).is_ok()
+            {
+                frame.rax = old;
+                return;
+            }
+            if flags & MREMAP_MAYMOVE == 0 { frame.rax = ENOMEM as u64; return; }
+            // Move: a fresh range from the mmap cursor; reserve the extension first, then move the
+            // existing pages in front of it. The cursor can land on a range an earlier hint took,
+            // so step past it as mmap does.
+            let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+            if curr_idx >= percpu.scheduler.tasks.len() { frame.rax = EBADF as u64; return; }
+            let len = newp as u64 * 0x1000;
+            let mut out = ENOMEM as u64;
+            for _ in 0..64 {
+                let at = percpu.scheduler.tasks[curr_idx].mmap_bump.claim(len, 0x1000);
+                if !in_user(at, newp) { break; }
+                let ext = at + oldp as u64 * 0x1000;
+                match crate::memory::reserve_user_pages(ext, newp - oldp, prot.0, prot.1, prot.2) {
+                    Ok(()) => {}
+                    Err(crate::memory::ReserveError::Occupied) => continue,
+                    Err(crate::memory::ReserveError::NoMemory) => break,
+                }
+                match crate::memory::move_user_pages(old, at, oldp) {
+                    Ok(()) => { out = at; break; }
+                    Err(crate::memory::MoveError::Occupied) => {
+                        crate::memory::unmap_user_pages(ext, newp - oldp);
+                        continue;
+                    }
+                    Err(e) => {
+                        crate::memory::unmap_user_pages(ext, newp - oldp);
+                        out = move_err(e);
+                        break;
+                    }
+                }
+            }
+            frame.rax = out;
+        },
+
         11 => { // SYS_MUNMAP(addr, len)
             // Without this, free() could never return memory to the kernel: musl unmaps any block
             // big enough to have been mmap'd, so a long-running program leaks every large
@@ -3669,6 +3766,70 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let path = path.as_str();
             if crate::vfs::VFS.stat(path).is_some() { frame.rax = EEXIST as u64; return; }
             frame.rax = if crate::vfs::VFS.symlink(target, path) { 0 } else { EACCES as u64 };
+        },
+
+        253 | 294 => { // SYS_INOTIFY_INIT() / SYS_INOTIFY_INIT1(flags)
+            // An instance is a pipe read end whose queue crate::inotify also holds (so it never
+            // reads as EOF) and writes events into. See inotify.rs.
+            const IN_NONBLOCK: u64 = 0x800;
+            const IN_CLOEXEC: u64 = 0x80000;
+            let flags = if id == 294 { arg1 } else { 0 };
+            if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 { frame.rax = EINVAL as u64; return; }
+            let table = match current_fd_table() { Some(t) => t, None => { frame.rax = EBADF as u64; return; } };
+            let mut t = table.lock();
+            let slot = match t.free_slot(3) { Some(s) => s, None => { frame.rax = EMFILE as u64; return; } };
+            t[slot] = Some(FileDescriptor::PipeRead(crate::inotify::new_instance()));
+            t.set_cloexec(slot, flags & IN_CLOEXEC != 0);
+            t.set_nonblock(slot, flags & IN_NONBLOCK != 0);
+            frame.rax = slot as u64;
+        },
+
+        254 | 255 => { // SYS_INOTIFY_ADD_WATCH(fd, path, mask) / SYS_INOTIFY_RM_WATCH(fd, wd)
+            let table = match current_fd_table() { Some(t) => t, None => { frame.rax = EBADF as u64; return; } };
+            let fd = arg1 as usize;
+            let snap = if fd < FD_MAX { table.lock()[fd].clone() } else { None };
+            drop(table);
+            let q = match snap {
+                Some(FileDescriptor::PipeRead(q)) if crate::inotify::is_instance(&q) => q,
+                Some(_) => { frame.rax = EINVAL as u64; return; }
+                None => { frame.rax = EBADF as u64; return; }
+            };
+            frame.rax = if id == 254 {
+                let path = match at_path(-100, arg2) { Ok(p) => p, Err(e) => { frame.rax = e as u64; return; } };
+                match crate::vfs::VFS.stat(path.as_str()) {
+                    Some(st) => crate::inotify::add_watch(&q, path.as_str(), arg3 as u32, st.is_dir()) as i64 as u64,
+                    None => ENOENT as u64,
+                }
+            } else {
+                crate::inotify::rm_watch(&q, arg2 as i32) as i64 as u64
+            };
+        },
+
+        86 | 265 => { // SYS_LINK(old, new) / SYS_LINKAT(olddirfd, old, newdirfd, new, flags)
+            // Hard links exist on ext4 (lwext4 ext4_flink); tmpfs has none and answers EPERM, which
+            // is the errno callers expect for "this filesystem can't" — fontconfig's FcAtomicLock
+            // tries link() and falls back to mkdir() on exactly EPERM/ENOTSUP/EACCES, but NOT on
+            // the ENOSYS this used to return, so its cache lock simply failed.
+            // Known gap: stat's st_nlink stays 1 (it is hard-coded for every file).
+            const AT_SYMLINK_FOLLOW: u64 = 0x400;
+            let (old, new) = if id == 86 {
+                match unsafe { (user_cstr(arg1), user_cstr(arg2)) } {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => { frame.rax = EFAULT as u64; return; }
+                }
+            } else {
+                if arg5 & !AT_SYMLINK_FOLLOW != 0 { frame.rax = EINVAL as u64; return; }
+                let a = match at_path(arg1 as i64, arg2) { Ok(p) => p, Err(e) => { frame.rax = e as u64; return; } };
+                let b = match at_path(arg3 as i64, arg4) { Ok(p) => p, Err(e) => { frame.rax = e as u64; return; } };
+                (a, b)
+            };
+            let st = match crate::vfs::VFS.stat(old.as_str()) {
+                Some(s) => s,
+                None => { frame.rax = ENOENT as u64; return; }
+            };
+            if st.is_dir() { frame.rax = (-1i64) as u64; return; } // EPERM: no directory hard links
+            if crate::vfs::VFS.stat(new.as_str()).is_some() { frame.rax = EEXIST as u64; return; }
+            frame.rax = match crate::vfs::VFS.link(old.as_str(), new.as_str()) { Ok(()) => 0, Err(e) => e as u64 };
         },
 
         41 => frame.rax = sys_socket(arg1, arg2, arg3) as u64,
