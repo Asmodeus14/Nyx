@@ -632,7 +632,6 @@ pub struct IntelWifiDriver {
     cur_ssid_len: u8,
     topology_up: bool,                // the fw context topology has been built (its ADD actions are spent)
     topology_bssid: [u8; 6],          // which BSS that topology is tuned to
-    gtk_idx: u8,                      // KeyID of the installed GTK (0xff = none); for NETTRACE
     pub rx_budget: u32,               // frames receive() may still hand over this poll (poll_wifi sets it)
     keys_installed: bool,             // PTK/GTK sit in the fw key slots (must be removed on teardown)
     fw_dead: bool,                    // the fw asserted; nothing will work again until a reboot
@@ -756,7 +755,6 @@ impl IntelWifiDriver {
             cur_ssid_len: 0,
             topology_up: false,
             topology_bssid: [0; 6],
-            gtk_idx: 0xff,
             rx_budget: u32::MAX,
             keys_installed: false,
             fw_dead: false,
@@ -2479,7 +2477,6 @@ impl IntelWifiDriver {
                 c[16..32].copy_from_slice(&gtk[..16]);
                 crate::serial_println!("[WIFI] P6c: GTK recovered (idx {}, {} B) — installing…",
                     key_id, gtk.len());
-                self.gtk_idx = key_id as u8;
                 return self.send_cfg_checked("SEC_KEY(GTK)", DATA_PATH_GROUP, 0x18, &c);
             }
             i += 2 + len;
@@ -3741,20 +3738,6 @@ impl IntelWifiDriver {
             // Protected, and the firmware did not decrypt it: ciphertext. Nothing to find.
             if fc1 & 0x40 != 0 && status & STATUS_DECRYPTED == 0 {
                 self.rx_undecrypted += 1;
-                // NETTRACE (see net_trace): what these are — destination (addr1) and the CCMP KeyID
-                // (bits 6-7 of the 4th CCMP header byte). Broadcast + KeyID != the installed GTK's
-                // index would mean a group rekey we never followed. At most one line per 10 s.
-                static LAST_UNDEC_LOG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-                let now = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
-                if now.saturating_sub(LAST_UNDEC_LOG.load(core::sync::atomic::Ordering::Relaxed)) > 10_000 {
-                    LAST_UNDEC_LOG.store(now, core::sync::atomic::Ordering::Relaxed);
-                    let keyid = (rd(f + hlen + 3) >> 6) & 3;
-                    crate::serial_println!(
-                        "[NETTRACE] t={} RX undecrypted #{}: da={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} keyid={} gtk_idx={}",
-                        now, self.rx_undecrypted, rd(f + 4), rd(f + 5), rd(f + 6), rd(f + 7), rd(f + 8), rd(f + 9),
-                        keyid, self.gtk_idx
-                    );
-                }
                 continue;
             }
 
@@ -3974,54 +3957,9 @@ impl smoltcp::phy::Device for IntelWifiDriver {
     }
 }
 
-// ── Network trace for "the first request after a quiet spell fails, the retry works" ──────────
-//
-// Seen on the Dell: `time sync`, `get example.com` and getaddrinfo each fail on the first try after
-// idle and succeed on the second. Two suspects, which this trace tells apart from one kernel-log
-// photo (System Monitor → Kernel log):
-//   1. ARP. The router's ARP request for us is BROADCAST, and group-addressed frames arrive under
-//      the GTK and are never decrypted here (rx_undecrypted). If the router has forgotten our MAC,
-//      it cannot deliver its reply until something else teaches it.
-//   2. smoltcp dropping, rather than holding, the packet whose send triggered an ARP lookup.
-// Logged: every ARP frame either way, the first IP packet after >30 s of TX silence, and (rate
-// limited) undecrypted group frames. Cheap: a few lines per idle→active transition.
-static NET_LAST_TX_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-fn ip4(b: &[u8]) -> [u8; 4] { [b[0], b[1], b[2], b[3]] }
-
-pub(crate) fn net_trace(tx: bool, frame: &[u8]) {
-    use core::sync::atomic::Ordering::Relaxed;
-    if frame.len() < 14 { return; }
-    let now = crate::time::UPTIME_MS.load(Relaxed);
-    let dir = if tx { "TX" } else { "RX" };
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if ethertype == 0x0806 && frame.len() >= 42 {
-        let op = u16::from_be_bytes([frame[20], frame[21]]);
-        let (s, t) = (ip4(&frame[28..32]), ip4(&frame[38..42]));
-        crate::serial_println!(
-            "[NETTRACE] t={} {} ARP {} sender={}.{}.{}.{} target={}.{}.{}.{}",
-            now, dir, if op == 1 { "who-has" } else if op == 2 { "reply" } else { "op?" },
-            s[0], s[1], s[2], s[3], t[0], t[1], t[2], t[3]
-        );
-    } else if tx && ethertype == 0x0800 && frame.len() >= 34 {
-        let last = NET_LAST_TX_MS.load(Relaxed);
-        if last == 0 || now.saturating_sub(last) > 30_000 {
-            let (proto, d) = (frame[23], ip4(&frame[30..34]));
-            crate::serial_println!(
-                "[NETTRACE] t={} TX first IP after {} ms quiet: proto={} dst={}.{}.{}.{}",
-                now, now.saturating_sub(last), proto, d[0], d[1], d[2], d[3]
-            );
-        }
-    }
-    if tx { NET_LAST_TX_MS.store(now, Relaxed); }
-}
-
 pub struct WifiRxToken(alloc::vec::Vec<u8>);
 impl smoltcp::phy::RxToken for WifiRxToken {
-    fn consume<R, F>(mut self, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
-        net_trace(false, &self.0);
-        f(&mut self.0)
-    }
+    fn consume<R, F>(mut self, f: F) -> R where F: FnOnce(&mut [u8]) -> R { f(&mut self.0) }
 }
 
 pub struct WifiTxToken<'a>(&'a mut IntelWifiDriver);
@@ -4029,7 +3967,6 @@ impl<'a> smoltcp::phy::TxToken for WifiTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R where F: FnOnce(&mut [u8]) -> R {
         let mut buf = alloc::vec![0u8; len];
         let result = f(&mut buf);
-        net_trace(true, &buf);
         unsafe { self.0.tx_ethernet(&buf); }
         self.0.tx_frames = self.0.tx_frames.saturating_add(1);
         self.0.tx_bytes = self.0.tx_bytes.saturating_add(len as u32);
