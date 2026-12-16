@@ -23,7 +23,7 @@
 #   NYX_SELFTEST_XFAIL   expected-failure list (default tools/selftest.xfail)
 #   NYX_SELFTEST_OUT     output dir (default target/qemu-selftest)
 #   NYX_SMOKE_ACCEL      passed through: auto | kvm | tcg
-#   NYX_SELFTEST_TIMEOUT per-case seconds (default 45)
+#   NYX_SELFTEST_TIMEOUT per-case seconds (default 150)
 #   NYX_SELFTEST_M01_TIMEOUT  seconds for M01 alone (default 300)
 # Exit: 0 every case matched its expectation; 1 a mismatch; 2 could not run.
 set -uo pipefail
@@ -32,7 +32,10 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=${1:-$ROOT/target/x86_64-unknown-none/release/nyx-kernel.efi.img}
 XFAIL_FILE=${NYX_SELFTEST_XFAIL:-$ROOT/tools/selftest.xfail}
 OUT=${NYX_SELFTEST_OUT:-$ROOT/target/qemu-selftest}
-TIMEOUT=${NYX_SELFTEST_TIMEOUT:-45}
+# 150, not 45: since the Ladybird payload became default, boot unpacks a ~120 MB initrd right
+# after "[ENTITY] Seed forged", which takes longer than 45 s under TCG — every case that boots the
+# full image (B01–B09, P02) timed out there, on old images too, which hid any real failure.
+TIMEOUT=${NYX_SELFTEST_TIMEOUT:-150}
 ALL_CASES="B01 B02 B03 B04 B05 B06 B07 B08 B09 B10 B11 B12 B13 B14 C01 L01 M01 M02 M03 M04 P01 P02"
 # P01 (M1-T5 AC3): a deliberate kernel fatal must stop every other core. Judged here, from serial.
 P01_CORES=4   # -smp 4 in tools/qemu-smoke.sh
