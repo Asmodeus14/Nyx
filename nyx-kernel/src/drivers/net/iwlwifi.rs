@@ -103,6 +103,10 @@ const TFH_TFD_SIZE: usize = 256;        // sizeof(iwl_tfh_tfd): num_tbs(2) + 25*
 // whole 802.11 frame, so it must exceed a full-MTU packet (~1556 B) — not just a mgmt frame.
 const TX_SLOT_SIZE: u64 = 2048;
 const TX_SLOTS: usize = 16;             // power of two; indexed by TFD index & (TX_SLOTS-1)
+/// At most this many data frames in flight: one staging buffer of headroom below TX_SLOTS.
+const TX_INFLIGHT_MAX: u32 = (TX_SLOTS - 1) as u32;
+/// A full queue with no completion for this long means TX_RESPs were missed: reset the count.
+const TX_STALL_MS: u64 = 50;
 const CMD_QUEUE_ID: u32 = 0;            // gen2/DQA command queue is queue 0
 // Real MAC from CSR (mac_addr_from_csr=0x380 for QuZ/9000-gen2). Try STRAP first, then OTP.
 const CSR_MAC_ADDR0_OTP:   usize = 0x380;
@@ -514,6 +518,21 @@ pub struct IntelWifiDriver {
     tx_data_ftb: Option<DmaRegion>,   // per-slot dedicated first-TB (≤20 B) buffers
     tx_queue_id: u16,                 // queue id returned by the fw
     tx_data_wptr: u32,                // producer index for the data queue
+    /// ★ TX flow control. Frames handed to the data queue whose TX_RESP has not come back yet.
+    /// The queue has 64 descriptors but only TX_SLOTS (16) staging buffers (slot = idx & 15), and
+    /// nothing used to limit either: a burst (netlog draining its backlog, a TLS handshake, Ladybird
+    /// starting) overwrote buffers and descriptors the card had not sent yet. Everything after that
+    /// was corrupt or silently gone — TCP connects timed out, the netlog stream stopped mid-line,
+    /// and the Dell froze. `transmit()` now refuses (smoltcp keeps the packet and retries) while
+    /// TX_INFLIGHT_MAX frames are outstanding.
+    tx_inflight: u32,
+    /// TSC of the last completion (or of the first send into an empty queue). If the queue is full
+    /// and nothing completes for TX_STALL_MS, the completions are assumed lost and the count reset —
+    /// a missed notification must not be able to stop transmission for good.
+    tx_progress_tsc: u64,
+    /// Times transmit() held a packet back because the queue was full / times the stall reset fired.
+    tx_backpressure: u32,
+    tx_stall_resets: u32,
 
     // --- Phase 6c: WPA2 4-way handshake state ---
     eapol_anonce: [u8; 32],           // AP's nonce (from EAPOL msg 1/4)
@@ -709,6 +728,10 @@ impl IntelWifiDriver {
             tx_data_ftb: None,
             tx_queue_id: 0,
             tx_data_wptr: 0,
+            tx_inflight: 0,
+            tx_progress_tsc: 0,
+            tx_backpressure: 0,
+            tx_stall_resets: 0,
             eapol_anonce: [0; 32],
             eapol_replay: [0; 8],
             eapol_kck: [0; 16],
@@ -2051,6 +2074,7 @@ impl IntelWifiDriver {
         self.topology_bssid = [0; 6];
         self.ap_bssid = [0; 6];
         self.tx_data_wptr = 0;
+        self.tx_inflight = 0;
         self.dhcp_done = false;
         self.dhcp_ip = [0; 4];
         self.dhcp_router = [0; 4];
@@ -2113,6 +2137,7 @@ impl IntelWifiDriver {
         self.ap_bssid = [0; 6];
         self.tx_queue_id = 0;
         self.tx_data_wptr = 0;
+        self.tx_inflight = 0;
         self.rx_desc_size = 0;
         self.dhcp_done = false;
         self.dhcp_ip = [0; 4];
@@ -2403,8 +2428,10 @@ impl IntelWifiDriver {
         let mic = hmac_sha1(&kck, &f[32..153]);
         f[113..129].copy_from_slice(&mic[..16]);
 
-        crate::serial_println!("[WIFI] P6c: TX EAPOL msg 2/4 (SNonce+MIC, psk={:?})…",
-            core::str::from_utf8(psk).unwrap_or("?"));
+        // The passphrase is NOT printed. It used to be, and with netlog the serial log now leaves
+        // the machine (UDP across the LAN, saved to a file on another PC). Its length is enough to
+        // spot an empty or truncated one.
+        crate::serial_println!("[WIFI] P6c: TX EAPOL msg 2/4 (SNonce+MIC, passphrase {} chars)…", psk.len());
         self.tx_data_frame(&f[..153], 24, 0x6);
     }
 
@@ -2736,6 +2763,10 @@ impl IntelWifiDriver {
 
         // --- advance + doorbell ---
         self.tx_data_wptr = wptr.wrapping_add(1);
+        if self.tx_inflight == 0 {
+            self.tx_progress_tsc = core::arch::x86_64::_rdtsc();
+        }
+        self.tx_inflight += 1;
         let door = (self.tx_data_wptr & 0xFFFF) | ((qid as u32) << 16);
         self.write32(HBUS_TARG_WRPTR, door);
         // (A per-frame "[WIFI] tx: qid=.. idx=.. frame_len=.. door=.." print lived here. It ran for
@@ -3035,6 +3066,7 @@ impl IntelWifiDriver {
                 let wptr = read_volatile((v as *const u8).add(12) as *const u16);
                 self.tx_queue_id = qid;
                 self.tx_data_wptr = wptr as u32;
+                self.tx_inflight = 0;
                 crate::serial_println!("[WIFI] P6b: TX queue allocated — id={} write_ptr={}", qid, wptr);
                 true
             }
@@ -3692,6 +3724,18 @@ impl IntelWifiDriver {
             let v = self.poll_next_rx(0)?;          // non-blocking probe
             let p = v as *const u8;
             let rd = |o: usize| read_volatile(p.add(o));
+            // TX_RESP (cmd 0x1C, group 0) for our data queue: frames have left the queue. The
+            // header's sequence is (queue << 8) | index; the response's first byte is frame_count
+            // (1 unless the firmware aggregated).
+            if rd(4) == 0x1C && rd(5) == 0x00 {
+                let qid = (rd(7) & 0x1f) as u16;
+                if qid == self.tx_queue_id {
+                    let n = match rd(8) { c @ 1..=64 => c as u32, _ => 1 };
+                    self.tx_inflight = self.tx_inflight.saturating_sub(n);
+                    self.tx_progress_tsc = core::arch::x86_64::_rdtsc();
+                }
+                continue;
+            }
             if rd(4) != 0xC1 || rd(5) != 0x00 {
                 self.rx_badsig += 1;
                 continue;                                     // not an RX_MPDU
@@ -3930,6 +3974,18 @@ impl smoltcp::phy::Device for IntelWifiDriver {
             self.tx_nospace = self.tx_nospace.saturating_add(1);
             return None;
         }
+        // Flow control (see `tx_inflight`). Returning None here is BACKPRESSURE in smoltcp 0.9: the
+        // socket keeps the packet and offers it again on a later poll.
+        if self.tx_inflight >= TX_INFLIGHT_MAX {
+            let mhz = crate::time::TSC_MHZ.load(core::sync::atomic::Ordering::Relaxed).max(1);
+            let waited_ms = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(self.tx_progress_tsc) / (mhz * 1000);
+            if waited_ms < TX_STALL_MS {
+                self.tx_backpressure = self.tx_backpressure.saturating_add(1);
+                return None;
+            }
+            self.tx_inflight = 0;
+            self.tx_stall_resets = self.tx_stall_resets.saturating_add(1);
+        }
         Some(WifiTxToken(self))
     }
 
@@ -4007,6 +4063,11 @@ impl IntelWifiDriver {
             self.rx_last_true_hdr,
             self.lease_remaining_secs().unwrap_or(0),
         )
+    }
+
+    /// TX flow control: `(in flight now, times held back, stall resets)`.
+    pub fn tx_flow(&self) -> (u32, u32, u32) {
+        (self.tx_inflight, self.tx_backpressure, self.tx_stall_resets)
     }
 
     /// Throughput counters: `(tx_frames, tx_bytes, tx_nospace, rx_bytes)`.
