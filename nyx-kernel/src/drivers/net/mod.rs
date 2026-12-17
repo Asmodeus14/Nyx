@@ -79,6 +79,40 @@ pub static WIFI_SOCKETS: Mutex<Option<SocketSet<'static>>> = Mutex::new(None);
 static WIFI_NETLOG: Mutex<crate::netlog::Slot> = Mutex::new(crate::netlog::Slot::new());
 static WIRED_NETLOG: Mutex<crate::netlog::Slot> = Mutex::new(crate::netlog::Slot::new());
 
+/// Wi-Fi poll health, for `wifi` in the Terminal (syscall 580 op 3): polls that ran, and polls
+/// skipped because a lock was held — [driver, iface, sockets, dns]. On the Dell the Wi-Fi stack died
+/// right after the first TCP connect while the desktop stayed alive; these tell "the poll stopped
+/// running" (a lock held forever) from "the poll runs but nothing leaves the card".
+static WIFI_POLLS_OK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static WIFI_POLL_BUSY: [core::sync::atomic::AtomicU64; 4] = [
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+    core::sync::atomic::AtomicU64::new(0),
+];
+
+/// `[polls_ok, busy_driver, busy_iface, busy_sockets, busy_dns, tx_inflight, tx_held_back,
+/// tx_stall_resets]`. The last three read u64::MAX when the driver lock is held right now.
+pub fn wifi_diag() -> [u64; 8] {
+    let (inflight, held, resets) = match WIFI_DRIVER.try_lock() {
+        Some(g) => g.as_ref().map(|w| {
+            let (a, b, c) = w.tx_flow();
+            (a as u64, b as u64, c as u64)
+        }).unwrap_or((0, 0, 0)),
+        None => (u64::MAX, u64::MAX, u64::MAX),
+    };
+    [
+        WIFI_POLLS_OK.load(Ordering::Relaxed),
+        WIFI_POLL_BUSY[0].load(Ordering::Relaxed),
+        WIFI_POLL_BUSY[1].load(Ordering::Relaxed),
+        WIFI_POLL_BUSY[2].load(Ordering::Relaxed),
+        WIFI_POLL_BUSY[3].load(Ordering::Relaxed),
+        inflight,
+        held,
+        resets,
+    ]
+}
+
 /// Does this interface have a usable (non-0.0.0.0) address yet?
 fn has_address(iface: &smoltcp::iface::Interface) -> bool {
     iface.ip_addrs().iter().any(|c| !c.address().is_unspecified())
@@ -960,13 +994,22 @@ pub fn poll_wifi() {
     // join instead of halting, even in the cases where it wouldn't deadlock outright.
     let mut driver_lock = match WIFI_DRIVER.try_lock() {
         Some(g) => g,
-        None => return,
+        None => {
+            WIFI_POLL_BUSY[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     let (mut iface_lock, mut sockets_lock, mut dns_lock) =
         match (WIFI_IFACE.try_lock(), WIFI_SOCKETS.try_lock(), WIFI_DNS_HANDLE.try_lock()) {
             (Some(i), Some(s), Some(d)) => (i, s, d),
-            _ => return,
+            (i, s, d) => {
+                if i.is_none() { WIFI_POLL_BUSY[1].fetch_add(1, Ordering::Relaxed); }
+                if s.is_none() { WIFI_POLL_BUSY[2].fetch_add(1, Ordering::Relaxed); }
+                if d.is_none() { WIFI_POLL_BUSY[3].fetch_add(1, Ordering::Relaxed); }
+                return;
+            }
         };
+    WIFI_POLLS_OK.fetch_add(1, Ordering::Relaxed);
 
     if let (Some(driver), Some(iface), Some(sockets), Some(dns_handle)) =
         (driver_lock.as_mut(), iface_lock.as_mut(), sockets_lock.as_mut(), dns_lock.as_mut())

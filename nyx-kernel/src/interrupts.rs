@@ -8099,6 +8099,11 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     crate::vfs::VFS.write_file(CONF, b"off");
                     frame.rax = 0;
                 }
+                3 => {
+                    // Wi-Fi poll health into [u64; 8] (drivers::net::wifi_diag).
+                    let v = crate::drivers::net::wifi_diag();
+                    frame.rax = if crate::uaccess::write_user(arg2, &v) { 0 } else { EFAULT as u64 };
+                }
                 _ => frame.rax = EINVAL as u64,
             }
         },

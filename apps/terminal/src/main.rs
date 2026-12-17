@@ -940,7 +940,21 @@ impl TerminalApp {
                             }
                             n => format!("lease: {} min left\n", n / 60),
                         },
-                    )
+                    ) + &{
+                        // Poll health + TX queue (syscall 580 op 3). Run `wifi` twice a few seconds
+                        // apart: `polls` frozen = the poll stopped (a lock held forever, which one is
+                        // the `busy` column climbing); `polls` climbing with netlog `sent` climbing
+                        // and nothing arriving = frames are not leaving the card.
+                        let mut d = [0u64; 8];
+                        let mut n = [0u64; 5];
+                        syscall(580, 3, d.as_mut_ptr() as u64, 0, 0, 0, 0);
+                        syscall(580, 0, n.as_mut_ptr() as u64, 0, 0, 0, 0);
+                        let q = |v: u64| if v == u64::MAX { "locked".to_string() } else { v.to_string() };
+                        format!(
+                            "poll: ok={} busy driver/iface/sockets/dns={}/{}/{}/{}   txq: inflight={} held={} resets={}   netlog sent={}\n",
+                            d[0], d[1], d[2], d[3], d[4], q(d[5]), q(d[6]), q(d[7]), n[3]
+                        )
+                    }
                 }
             }
         }
