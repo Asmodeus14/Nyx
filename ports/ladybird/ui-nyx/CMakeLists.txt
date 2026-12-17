@@ -8,8 +8,8 @@
 # libexec/<Service> as HARD LINKS to bin/Ladybird, so Ladybird's unchanged helper lookup
 # (LibWebView get_paths_for_helper_process) execs the same file under the helper's name.
 
-add_executable(ladybird main.cpp NyxWindow.cpp)
-target_link_libraries(ladybird PRIVATE LibCore LibGfx LibMain LibURL LibWeb LibWebView)
+add_executable(ladybird main.cpp NyxWindow.cpp Toolbar.cpp)
+target_link_libraries(ladybird PRIVATE LibCore LibGfx LibMain LibURL LibWeb LibWebView skia)
 
 # Service -> its static library plus the extra libraries its own executable linked.
 set(NYX_MULTICALL_SERVICES WebContent RequestServer ImageDecoder WebWorker Compositor)

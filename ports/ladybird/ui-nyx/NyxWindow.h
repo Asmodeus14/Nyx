@@ -28,6 +28,7 @@
 #include <pthread.h>
 #include <vector>
 #include <stdint.h>
+#include <string.h>
 
 namespace Nyx {
 
@@ -94,6 +95,18 @@ public:
 
     // Ask the window thread to flush the shared pixels to the screen.
     void mark_dirty() { m_dirty.store(true, std::memory_order_release); }
+
+    // Main thread: the caption's live context (the shell draws "name · context"). UTF-8, cut to the
+    // header's 63 bytes on a character boundary — a split codepoint would make the shell drop it.
+    void set_context(char const* utf8, size_t length)
+    {
+        size_t n = length < sizeof(m_header->context) - 1 ? length : sizeof(m_header->context) - 1;
+        while (n > 0 && n < length && (static_cast<unsigned char>(utf8[n]) & 0xC0) == 0x80)
+            --n;
+        memset(m_header->context, 0, sizeof(m_header->context));
+        memcpy(m_header->context, utf8, n);
+        mark_dirty();
+    }
 
     // Main thread: switch to a fresh buffer of `width` x `height` (as the server sent it in
     // MSG_WINDOW_RESIZED). The old picture is kept top-left, the rest is white, until the next frame.
