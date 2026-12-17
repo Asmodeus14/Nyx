@@ -142,6 +142,10 @@ void Window::run()
     m_header->height = m_req_height;
     m_header->flags = 0;
     memcpy(m_header->title, m_title, sizeof(m_title));
+    // The shell maps a window to its dock slot by the DIRECTORY of the icon path it declares, so
+    // this is what makes the dock's Ladybird glyph show as running (apps/shell APPS row).
+    static constexpr char icon[] = "/mnt/nvme/ladybird/icon.png";
+    memcpy(m_header->icon, icon, sizeof(icon));
     m_pixels = reinterpret_cast<uint32_t*>(base + sizeof(WindowHeader));
     // An opaque white page until Ladybird's first frame arrives.
     for (uint64_t i = 0; i < uint64_t(m_req_width) * m_req_height; ++i)

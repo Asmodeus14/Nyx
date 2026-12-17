@@ -86,15 +86,15 @@ struct App {
 /// ★ On icons. Meridian's set was drawn for the design's eight-app dock, not for this machine's
 /// thirteen, so some assignments are approximations chosen once and written down rather than
 /// re-argued at each call site: `u-grid` for a picture gallery, `u-check` for a smoke test,
-/// `u-shield` for a conformance harness, `u-branch` for a toolchain artefact. `a-browser` — a globe,
-/// drawn for a browser that has since been deleted — goes to GL Cube, which renders a rotating solid
-/// and is the only thing left in the set that is a sphere.
+/// `u-shield` for a conformance harness, `u-branch` for a toolchain artefact. `a-browser` — the
+/// globe, drawn for a browser — is Ladybird's again (it had gone to GL Cube while there was no
+/// browser); GL Cube shares `a-code` with the other graphics demo.
 /// ★ Step 20 removed a row: **Wi-Fi**. It was an application because there was nowhere else to put
 /// a network picker; now there is. The Entity surface drills into the network view in place, and the
 /// Command still reaches it by the same "Network — …" row it always had — so nothing that used to
 /// be reachable stopped being reachable, only the window went away. That is the whole of the build
 /// order's *"only once the Entity drill-down is doing its job"*.
-const APPS: [App; 12] = [
+const APPS: [App; 13] = [
     App { icon: Icons::APP_FILES,    label: "Files",          bundle: "/mnt/nvme/apps/Explorer.nyx/" },
     App { icon: Icons::APP_TERMINAL, label: "Terminal",       bundle: "/mnt/nvme/apps/Terminal.nyx/" },
     App { icon: Icons::APP_QCLANG,   label: "QCLang",         bundle: "/mnt/nvme/apps/QcStudio.nyx/" },
@@ -102,19 +102,23 @@ const APPS: [App; 12] = [
     App { icon: Icons::APP_MONITOR,  label: "System Monitor", bundle: "/mnt/nvme/apps/SystemMonitor.nyx/" },
     App { icon: Icons::GRID,         label: "Image Viewer",   bundle: "/mnt/nvme/apps/ImageViewer.nyx/" },
     App { icon: Icons::APP_SETTINGS, label: "Settings",       bundle: "/mnt/nvme/apps/Settings.nyx/" },
-    App { icon: Icons::APP_BROWSER,  label: "GL Cube",        bundle: "/mnt/nvme/apps/GlCube.nyx/" },
+    App { icon: Icons::APP_CODE,     label: "GL Cube",        bundle: "/mnt/nvme/apps/GlCube.nyx/" },
     App { icon: Icons::APP_CODE,     label: "Std GUI",        bundle: "/mnt/nvme/apps/StdGui.nyx/" },
     App { icon: Icons::CHECK,        label: "Std Hello",      bundle: "/mnt/nvme/apps/StdHello.nyx/" },
     App { icon: Icons::SHIELD,       label: "POSIX Probe",    bundle: "/mnt/nvme/apps/PosixProbe.nyx/" },
     App { icon: Icons::BRANCH,       label: "Hello C (musl)", bundle: "/mnt/nvme/apps/HelloC.nyx/" },
+    // Ladybird ships as its own bundle outside /apps (ports/ladybird/stage-bundle.sh): run.bin is
+    // the lbbrowse launcher, and its window declares /mnt/nvme/ladybird/icon.png so the dock can
+    // match it. Appended LAST so no existing DOCK index moves.
+    App { icon: Icons::APP_BROWSER,  label: "Ladybird",       bundle: "/mnt/nvme/ladybird/" },
 ];
 
 /// The dock, left to right, as indices into [`APPS`]. `None` at index 7 is the divider — a hairline,
 /// not a glyph.
 ///
-/// ★ This deliberately differs from `Icons::DOCK`, which is the design document's dock. Two of the
-/// design's eight slots have no application on this system: `a-browser` (the graphical browser was
-/// deleted — browsing is `get`/`links`/`open` in the Terminal now) and `a-entity` (`libs/entity` is
+/// ★ This deliberately differs from `Icons::DOCK`, which is the design document's dock. One of the
+/// design's eight slots has no application on this system (`a-browser` was the second, until
+/// Ladybird — see below): `a-entity` (`libs/entity` is
 /// a library the shell links, not a window you open). A dock glyph whose exec path is not on the
 /// image launches nothing and reads as a hang, which is exactly why those rows were cut from the old
 /// start menu too. So the count the design's argument rests on — eight glyphs and one mark — is
@@ -126,8 +130,12 @@ const APPS: [App; 12] = [
 /// what the old compositor's three parallel lists used to do before they were collapsed into one
 /// table. Wi-Fi's slot went to GL Cube rather than being left empty — the design's argument rests on
 /// there being eight.
+///
+/// ★ 2026-12-17: the slot after the divider is the design's own `a-browser` again — Ladybird
+/// (APPS[12]), now that a browser ships. ⚠️ Its bundle is only on images built with a Ladybird
+/// build present (Build.sh, NYX_LADYBIRD_BROWSER); on one without it, that glyph launches nothing.
 const DOCK: [Option<usize>; layout::DOCK_SLOTS] =
-    [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), None, Some(7)];
+    [Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), None, Some(12)];
 
 /// Fork+exec `<bundle>run.bin`.
 ///
