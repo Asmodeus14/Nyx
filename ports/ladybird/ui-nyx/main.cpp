@@ -18,7 +18,11 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/SharedImageBuffer.h>
 #include <LibGfx/SystemTheme.h>
+#include <AK/Time.h>
 #include <LibMain/Main.h>
+#include <LibWeb/Page/InputEvent.h>
+#include <LibWeb/UIEvents/KeyCode.h>
+#include <LibWeb/UIEvents/MouseButton.h>
 #include <LibWebView/Application.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
@@ -72,7 +76,106 @@ public:
         reset_viewport_size(Web::DevicePixelSize { m_window.width(), m_window.height() });
     }
 
+    // ── Stage 3: input ───────────────────────────────────────────────────────────────────────────
+    // The window server's protocol is coarser than the web's, so a little is synthesised here:
+    //  - MSG_MOUSE_EVENT is ONE message per click (no button, no release): it becomes down + up of
+    //    the primary button, with click_count 2 for a second click close in time and place (that is
+    //    what selects a word).
+    //  - MSG_KEY_EVENT is one character per key press (no release): it becomes KeyDown + KeyUp.
+    //    Navigation keys arrive as private-use characters (libs/api `keys`); F-keys are stage 4.
+
+    void mouse_move(int x, int y)
+    {
+        m_pointer = { x, y };
+        mouse(Web::MouseEvent::Type::MouseMove, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, 0);
+    }
+
+    void mouse_leave()
+    {
+        mouse(Web::MouseEvent::Type::MouseLeave, Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, 0);
+    }
+
+    void click(int x, int y)
+    {
+        auto now = MonotonicTime::now();
+        bool again = m_last_click.has_value() && (now - *m_last_click).to_milliseconds() < 500
+            && abs(x - m_pointer.x()) <= 4 && abs(y - m_pointer.y()) <= 4;
+        m_click_count = again ? m_click_count + 1 : 1;
+        m_last_click = now;
+        m_pointer = { x, y };
+        auto primary = Web::UIEvents::MouseButton::Primary;
+        mouse(Web::MouseEvent::Type::MouseDown, primary, primary, m_click_count);
+        mouse(Web::MouseEvent::Type::MouseUp, primary, Web::UIEvents::MouseButton::None, m_click_count);
+        dbgln("ladybird: click at {},{} (count {})", x, y, m_click_count);
+    }
+
+    void scroll_by(i64 pixels)
+    {
+        Web::MouseEvent event { Web::MouseEvent::Type::MouseWheel, position(), position(),
+            Web::UIEvents::MouseButton::None, Web::UIEvents::MouseButton::None, Web::UIEvents::Mod_None,
+            0, double(pixels), 0, nullptr };
+        enqueue_input_event(move(event));
+    }
+
+    void key(u32 c)
+    {
+        using namespace Web::UIEvents;
+        KeyCode code = Key_Invalid;
+        u32 code_point = 0;
+        bool insert = false;
+        auto mods = Mod_None;
+        switch (c) {
+        case '\n':
+        case '\r':
+            code = Key_Return, code_point = '\n', insert = true;
+            break;
+        case 0x08:
+            code = Key_Backspace;
+            break;
+        case '\t':
+            code = Key_Tab, code_point = '\t';
+            break;
+        case 0x1b:
+            code = Key_Escape;
+            break;
+        case 0xE010: code = Key_Left; break;
+        case 0xE011: code = Key_Right; break;
+        case 0xE012: code = Key_Up; break;
+        case 0xE013: code = Key_Down; break;
+        case 0xE014: code = Key_Home; break;
+        case 0xE015: code = Key_End; break;
+        case 0xE016: code = Key_Delete; break;
+        case 0xE017: code = Key_PageUp; break;
+        case 0xE018: code = Key_PageDown; break;
+        default:
+            if (c >= 0x20 && c < 0xE000) {
+                code = code_point_to_key_code(c);
+                code_point = c;
+                insert = true;
+                if (c >= 'A' && c <= 'Z')
+                    mods = Mod_Shift;
+            }
+            break;
+        }
+        if (code == Key_Invalid && code_point == 0)
+            return; // F-keys, media keys, ...: not for the page
+        enqueue_input_event(Web::KeyEvent { Web::KeyEvent::Type::KeyDown, code, mods, code_point, false, insert, nullptr });
+        enqueue_input_event(Web::KeyEvent { Web::KeyEvent::Type::KeyUp, code, mods, code_point, false, false, nullptr });
+    }
+
 private:
+    Web::DevicePixelPoint position() const { return { m_pointer.x(), m_pointer.y() }; }
+
+    void mouse(Web::MouseEvent::Type type, Web::UIEvents::MouseButton button, Web::UIEvents::MouseButton buttons, int clicks)
+    {
+        enqueue_input_event(Web::MouseEvent { type, position(), position(), button, buttons,
+            Web::UIEvents::Mod_None, 0, 0, clicks, nullptr });
+    }
+
+    Gfx::IntPoint m_pointer;
+    Optional<MonotonicTime> m_last_click;
+    int m_click_count { 0 };
+
 
     // Copy WebContent's front bitmap into the window's shared pixels. Both are 32-bit B,G,R,A in
     // memory (Ladybird BGRA8888/BGRx8888, Nyx 0xAARRGGBB little-endian), so a row is one memcpy;
@@ -173,8 +276,23 @@ static ErrorOr<int> browser_main(Main::Arguments arguments)
             case Nyx::MSG_WINDOW_RESIZED:
                 resize = Gfx::IntSize { int(msg.data1), int(msg.data2) };
                 break;
+            case Nyx::MSG_MOUSE_MOVE:
+                view->mouse_move(int(msg.data1), int(msg.data2));
+                break;
+            case Nyx::MSG_MOUSE_EVENT:
+                view->click(int(msg.data1), int(msg.data2));
+                break;
+            case Nyx::MSG_MOUSE_LEAVE:
+                view->mouse_leave();
+                break;
+            case Nyx::MSG_SCROLL_DELTA:
+                view->scroll_by(i64(msg.data1));
+                break;
+            case Nyx::MSG_KEY_EVENT:
+                view->key(u32(msg.data1));
+                break;
             default:
-                break; // input and theme: stage 3
+                break; // theme: later
             }
         }
         if (resize.has_value())

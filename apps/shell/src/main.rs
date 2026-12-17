@@ -1543,6 +1543,19 @@ fn client_scroll(client: &Client) -> (usize, usize) {
     (hdr.content_h as usize, hdr.scroll_off as usize)
 }
 
+/// Does this client scroll itself (WIN_FLAG_SCROLL_DELTA)? Then it gets relative scroll deltas and
+/// no scrollbar is drawn for it.
+fn client_scrolls_itself(client: &Client) -> bool {
+    if client.buffer.is_null() {
+        return false;
+    }
+    let hdr = unsafe {
+        &*((client.buffer as *const u8).sub(core::mem::size_of::<WindowHeader>())
+            as *const WindowHeader)
+    };
+    hdr.flags & WIN_FLAG_SCROLL_DELTA != 0
+}
+
 /// A client's live caption context and dirty flag — `.w-cap .ctx` and the unsaved tick.
 ///
 /// Read from the mapped header on every frame, exactly like [`client_scroll`], because the whole
@@ -3659,6 +3672,11 @@ impl Shell {
             None => return,
         };
         let r = self.clients[idx].win.r;
+        // A window that scrolls itself (Ladybird) gets the raw delta; it has no scroll state here.
+        if client_scrolls_itself(&self.clients[idx]) {
+            sys_ipc_send(self.clients[idx].owner_pid, MSG_SCROLL_DELTA, delta as i64 as u64, 0);
+            return;
+        }
         let (content_h, off) = client_scroll(&self.clients[idx]);
         let max = content_h as i32 - r.h;
         if max <= 0 {

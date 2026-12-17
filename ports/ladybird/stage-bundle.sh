@@ -45,7 +45,7 @@ ln "$OUT/lbbrowse" "$OUT/run.bin"
 # The same launcher with an HTTPS page built in: one step to test TLS on hardware.
 "$TC/nyx-clang" -O2 -static -DNYX_URL='"https://example.com/"' "$HERE/toolchain/test/lbbrowse.c" -o "$OUT/lbhttps"
 "$TC/nyx-strip" "$OUT/lbhttps"
-cp "$HERE/www/start.html" "$OUT/www/start.html"
+cp "$HERE"/www/*.html "$OUT/www/"
 echo "file:///mnt/nvme/ladybird/www/start.html" > "$OUT/url"
 
 echo "[ladybird-bundle] $(du -sh "$OUT" | cut -f1) at $OUT (one bin/Ladybird; libexec/* are hard links to it)"

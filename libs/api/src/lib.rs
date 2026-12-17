@@ -56,6 +56,10 @@ pub const WIN_MAGIC: u32 = 0x4E595857;
 pub const WIN_FLAG_NONE: u32 = 0;
 pub const WIN_FLAG_FRAMELESS: u32 = 1;
 pub const WIN_FLAG_TRANSPARENT: u32 = 2;
+/// The app scrolls its own content and cannot report a content height (a web page: WebContent owns
+/// the scroll position). The shell draws NO scrollbar for it — a thumb it could not keep honest — and
+/// delivers touchpad scrolling as relative [`MSG_SCROLL_DELTA`] instead of absolute [`MSG_SCROLL`].
+pub const WIN_FLAG_SCROLL_DELTA: u32 = 4;
 
 // ─────────────────────────────────────────────────────────────────────────
 // NYX-OS IPC CORE PROTOCOL CONSTANTS
@@ -121,6 +125,10 @@ pub const MSG_THEME_CHANGED: u64 = 13;
 /// else. So an app never sets its own theme directly — it asks, and then it is told, which keeps the
 /// shell the single source of truth even when the request came from Settings.
 pub const MSG_SET_THEME: u64 = 14;
+
+/// Shell → app, for windows with [`WIN_FLAG_SCROLL_DELTA`]: scroll by `data1` pixels, an `i64`
+/// carried in the u64 (positive = content moves up, i.e. toward the end; the touchpad's sign).
+pub const MSG_SCROLL_DELTA: u64 = 15;
 
 /// `data1` for the two messages above.
 pub const THEME_LIGHT: u64 = 0;

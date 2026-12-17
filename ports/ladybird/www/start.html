@@ -11,9 +11,14 @@
   .bar { display: flex; height: 8px; margin: 24px 0; }
   .bar span { flex: 1; }
   code { font-family: monospace; background: #ecece6; padding: 1px 5px; border-radius: 3px; }
+  /* Fixed top-right so the QEMU input test can aim at it: page (724..984, 40..96) at 1024 wide. */
+  #inputtest { position: fixed; right: 40px; top: 40px; width: 260px; height: 56px; line-height: 56px;
+               text-align: center; background: #29335c; color: #fbfbf8; border-radius: 8px;
+               text-decoration: none; font-size: 16px; }
 </style>
 </head>
 <body>
+<a id="inputtest" href="input.html">Input test page</a>
 <main>
   <h1>Ladybird is running on Nyx</h1>
   <p>This page was laid out by LibWeb and painted by WebContent, then copied into a Meridian window.</p>

@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Input test</title>
+<style>
+  /* Fixed geometry on purpose: the QEMU test (and a person) can aim at known page coordinates.
+     Every interaction is reported in document.title, which the Nyx front-end logs on serial. */
+  html, body { margin: 0; background: #fbfbf8; color: #1d1d1b; font-family: sans-serif; }
+  #count { position: absolute; left: 40px; top: 40px; width: 400px; height: 100px;
+           font-size: 22px; border: 0; border-radius: 8px; background: #29335c; color: #fbfbf8; }
+  #text  { position: absolute; left: 40px; top: 200px; width: 400px; height: 50px;
+           font-size: 22px; padding: 0 12px; box-sizing: border-box; border: 2px solid #669bbc;
+           border-radius: 6px; background: #fff; }
+  #hint  { position: absolute; left: 480px; top: 40px; width: 460px; font-size: 16px; line-height: 1.5; }
+  #tall  { position: absolute; left: 0; top: 300px; width: 100%; height: 4000px;
+           background: linear-gradient(#fbfbf8, #e4572e); }
+</style>
+</head>
+<body>
+<button id="count">Clicked 0 times</button>
+<input id="text" placeholder="Type here">
+<p id="hint">Click the button, click the field and type, then click below and press Page Down
+(or scroll with two fingers). Each change shows in the window's title.</p>
+<div id="tall"></div>
+<script>
+  let clicks = 0;
+  const button = document.getElementById("count");
+  const text = document.getElementById("text");
+  function report() {
+    document.title = "clicks=" + clicks + " text=" + text.value + " scroll=" + Math.round(window.scrollY);
+  }
+  button.addEventListener("click", () => {
+    clicks++;
+    button.textContent = "Clicked " + clicks + (clicks === 1 ? " time" : " times");
+    report();
+  });
+  text.addEventListener("input", report);
+  window.addEventListener("scroll", report);
+</script>
+</body>
+</html>

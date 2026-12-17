@@ -46,7 +46,12 @@ enum : uint64_t {
     MSG_MOUSE_MOVE = 11,
     MSG_MOUSE_LEAVE = 12,
     MSG_THEME_CHANGED = 13,
+    MSG_SCROLL_DELTA = 15, // data1 = i64 pixels, positive scrolls toward the end
 };
+
+// libs/api WIN_FLAG_SCROLL_DELTA: we scroll ourselves (WebContent owns the page's scroll position),
+// so the shell draws no scrollbar and sends touchpad scrolling as MSG_SCROLL_DELTA.
+static constexpr uint32_t WIN_FLAG_SCROLL_DELTA = 4;
 
 struct IpcMessage {
     uint64_t sender_pid;
