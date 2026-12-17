@@ -980,11 +980,15 @@ pub fn poll_wifi() {
 
         gate_dns_on_source_address(iface, sockets, *dns_handle, "WIFI");
 
+        // Quiet window: nothing printed while this core polls the stack is queued for netlog (it
+        // would become traffic that prints again — see netlog::QUIET_CORES).
+        let quiet = crate::netlog::quiet_begin();
         if let Some(mut slot) = WIFI_NETLOG.try_lock() {
             crate::netlog::drain(&mut slot, wifi_iface_gen(), sockets, has_address(iface));
         }
         driver.rx_budget = WIFI_RX_BUDGET; // bounds this (masked) poll — see poll_network
         let _ = iface.poll(timestamp, driver, sockets);
+        crate::netlog::quiet_end(quiet);
 
         // ── Lease maintenance ───────────────────────────────────────────────────────────────────
         //
@@ -1194,10 +1198,12 @@ fn poll_network_locked() {
         // DNS query in flight across that moment would reach smoltcp's unguarded unwrap.
         gate_dns_on_source_address(iface, sockets, *dns_handle, "NET");
 
+        let quiet = crate::netlog::quiet_begin(); // see the Wi-Fi poll
         if let Some(mut slot) = WIRED_NETLOG.try_lock() {
             crate::netlog::drain(&mut slot, 0, sockets, has_address(iface));
         }
         let _ = iface.poll(timestamp, driver, sockets);
+        crate::netlog::quiet_end(quiet);
 
         //  THE FIX: Extract DHCP config FIRST, drop the lock, THEN apply it!
         let mut dhcp_config = None;

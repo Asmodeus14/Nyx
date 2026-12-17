@@ -2738,8 +2738,11 @@ impl IntelWifiDriver {
         self.tx_data_wptr = wptr.wrapping_add(1);
         let door = (self.tx_data_wptr & 0xFFFF) | ((qid as u32) << 16);
         self.write32(HBUS_TARG_WRPTR, door);
-        crate::serial_println!("[WIFI] tx: qid={} idx={} frame_len={} door={:#x}",
-            qid, idx, frame.len(), door);
+        // (A per-frame "[WIFI] tx: qid=.. idx=.. frame_len=.. door=.." print lived here. It ran for
+        // EVERY data frame, inside the masked Wi-Fi poll, and with netlog on it fed itself: each log
+        // datagram's TX printed a line, which became the next datagram — the log filled with its
+        // own echo and the machine stopped responding. 2026-12-17.)
+        let _ = door;
         true
     }
 

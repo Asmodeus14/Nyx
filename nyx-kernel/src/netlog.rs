@@ -41,8 +41,38 @@ static TARGET_PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
 pub static SENT_DATAGRAMS: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// Cores (APIC-ID bits) currently inside a network poll. Whatever they print is NOT queued.
+///
+/// ★ Feedback guard. Sending the log is itself network traffic: anything printed while a stack is
+/// polled (a driver's per-frame trace, a smoltcp warning) would become the next datagram, whose
+/// transmission prints again — forever. That is exactly what a per-frame "[WIFI] tx:" print in the
+/// iwlwifi data path did on the Dell: the log filled with its own echo and the masked poll spun
+/// the machine to a stop. Per core, so other cores' output in the same moment still gets through.
+static QUIET_CORES: AtomicU64 = AtomicU64::new(0);
+pub static QUIET_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+fn core_bit() -> u64 {
+    let id = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
+    if id < 64 { 1 << id } else { 0 }
+}
+
+/// Enter / leave a network poll on this core (drivers/net). Pair them; the value is opaque.
+pub fn quiet_begin() -> u64 {
+    let bit = core_bit();
+    QUIET_CORES.fetch_or(bit, Ordering::AcqRel);
+    bit
+}
+pub fn quiet_end(bit: u64) {
+    QUIET_CORES.fetch_and(!bit, Ordering::AcqRel);
+}
+
 /// Record bytes for the network. Never blocks, never allocates (see the module note).
 pub fn push(bytes: &[u8]) {
+    // The common case (no poll anywhere) costs one load; only then is it worth asking which core.
+    if QUIET_CORES.load(Ordering::Acquire) != 0 && QUIET_CORES.load(Ordering::Acquire) & core_bit() != 0 {
+        QUIET_DROPPED.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        return;
+    }
     if BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         DROPPED_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         return;
@@ -207,12 +237,17 @@ pub fn drain(slot: &mut Slot, generation: u64, sockets: &mut smoltcp::iface::Soc
         let mut line = [0u8; 96];
         let mut w = SliceWriter { buf: &mut line, len: 0 };
         let _ = core::fmt::Write::write_fmt(&mut w, format_args!(
-            "[NETLOG] heartbeat: {} datagrams sent, {} bytes dropped\n",
+            "[NETLOG] heartbeat: {} datagrams sent, {} bytes dropped, {} muted in polls\n",
             SENT_DATAGRAMS.load(Ordering::Relaxed),
-            DROPPED_BYTES.load(Ordering::Relaxed)
+            DROPPED_BYTES.load(Ordering::Relaxed),
+            QUIET_DROPPED.load(Ordering::Relaxed)
         ));
         let n = w.len;
+        // `drain` runs inside a quiet window, which would mute the heartbeat too: lift it for this.
+        let bit = core_bit();
+        let was = QUIET_CORES.fetch_and(!bit, Ordering::AcqRel) & bit;
         push(&line[..n]);
+        QUIET_CORES.fetch_or(was, Ordering::AcqRel);
     }
 
     let socket = sockets.get_mut::<udp::Socket>(handle);
