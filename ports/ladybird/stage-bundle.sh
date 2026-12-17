@@ -34,10 +34,15 @@ for f in DejaVuSans DejaVuSans-Bold DejaVuSerif DejaVuSerif-Bold DejaVuSansMono 
   cp "$DEJAVU/$f.ttf" "$OUT/share/fonts/"
 done
 cp "$HERE/fonts.conf" "$OUT/etc/fonts/fonts.conf"
+# Root CAs for https:// (lbbrowse passes --certificate=.../etc/cacert.pem to RequestServer).
+cp /etc/ssl/certs/ca-certificates.crt "$OUT/etc/cacert.pem"
 
 # The launcher (Nyx's `exec` passes no arguments) and the page it opens.
 "$TC/nyx-clang" -O2 -static "$HERE/toolchain/test/lbbrowse.c" -o "$OUT/lbbrowse"
 "$TC/nyx-strip" "$OUT/lbbrowse"
+# The same launcher with an HTTPS page built in: one step to test TLS on hardware.
+"$TC/nyx-clang" -O2 -static -DNYX_URL='"https://example.com/"' "$HERE/toolchain/test/lbbrowse.c" -o "$OUT/lbhttps"
+"$TC/nyx-strip" "$OUT/lbhttps"
 cp "$HERE/www/start.html" "$OUT/www/start.html"
 echo "file:///mnt/nvme/ladybird/www/start.html" > "$OUT/url"
 
