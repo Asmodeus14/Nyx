@@ -842,6 +842,12 @@ impl Scheduler {
                             if let Some(cores) = &crate::percpu::PER_CPU {
                                 if let Some(pc) = cores.get(c) {
                                     let apic = pc.apic_id as u64;
+                                    // Who it was running (read without its lock — the core is
+                                    // wedged, which is the point; worst case a stale name).
+                                    let cur = pc.scheduler.core_task_idx[c % 32];
+                                    if let Some(t) = pc.scheduler.tasks.get(cur) {
+                                        crate::postmortem::note_stall_task(&t.name, t.pid);
+                                    }
                                     if apic < 64 {
                                         crate::postmortem::STALL_PROBE.fetch_or(1 << apic, Ordering::AcqRel);
                                         crate::apic::send_nmi_to(pc.apic_id);

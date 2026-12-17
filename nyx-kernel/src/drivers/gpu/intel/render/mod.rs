@@ -264,6 +264,10 @@ pub const MOCS_GFX_ENTRY: u32 = 0x0000_003B;
 /// How many times `ensure_ready` found the MOCS table lost (RC6) and re-programmed it. For `gpu`.
 pub static MOCS_RESTORES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// UPTIME_MS of the last render-engine use (`ensure_ready` runs before every draw). The idle-park
+/// in `IntelGpuDriver::maybe_park_gpu` must see the renderer idle too, not just the blitter.
+pub static LAST_RENDER_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The GPU's PCI device ID, set at boot. For `gpu`.
 pub static DEVICE_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -521,6 +525,8 @@ impl RenderEngine {
     /// The engine is idle here (no in-flight batch), and `rcs_submit` reads TAIL from the register
     /// every call, so resetting HEAD/TAIL to 0 resyncs automatically — safe.
     pub unsafe fn ensure_ready(&mut self) {
+        LAST_RENDER_MS.store(crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed),
+            core::sync::atomic::Ordering::Relaxed);
         self.forcewake_render();
 
         // Only touch engine-MODE registers (GFX_MODE ring-select) + MOCS when the ring actually needs

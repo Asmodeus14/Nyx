@@ -138,24 +138,65 @@ pub static STALL_PROBE: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 
 /// From the NMI handler: if this core was probed, record where it was and return true.
 /// Lock-free and allocation-free (NMI context).
-pub fn answer_stall_probe(apic_id: u64, logical: u8, rip: u64) -> bool {
+pub fn answer_stall_probe(apic_id: u64, logical: u8, rip: u64, rflags: u64, cs: u64) -> bool {
     use core::sync::atomic::Ordering;
     let bit = if apic_id < 64 { 1u64 << apic_id } else { return false };
     if STALL_PROBE.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
         return false;
     }
     let v: u32 = ((logical as u32 + 1) << 28) | (rip as u32 & 0x0FFF_FFFF);
+    // ★ The low 28 bits alone could not tell a kernel loop from user code or a wild jump (hw23/24:
+    // three records at 0x5xxxxxx, none inside the kernel image). So also: the full RIP, and the
+    // state that separates the two possible causes of a dark core —
+    //   IF=0             : spinning with interrupts masked (a kernel loop / lock);
+    //   IF=1, timer dead : the core runs fine but its APIC timer stopped, so it never preempts.
+    let (lvt, ccr) = crate::apic::timer_state();
+    let mut flags: u8 = 0;
+    if rflags & (1 << 9) != 0 { flags |= 1; }          // IF
+    flags |= ((cs & 3) as u8) << 1;                    // CPL (bits 1-2)
+    if lvt & (1 << 16) != 0 { flags |= 1 << 3; }       // LVT timer masked
+    if ccr == 0 { flags |= 1 << 4; }                   // timer count stuck at 0
+    flags |= 1 << 7;                                   // "valid"
     unsafe {
         for (i, r) in REG_STALL_RIP.iter().enumerate() {
             write_reg(*r, (v >> (i * 8)) as u8);
         }
+        for i in 0..8u8 {
+            write_reg(REG_STALL_FULL_RIP + i, (rip >> (i * 8)) as u8);
+        }
+        write_reg(REG_STALL_FLAGS, flags);
     }
     crate::serial::bc("\n[STALL-NMI] core ");
     crate::serial::bc_hex(logical as u64);
     crate::serial::bc(" was wedged (no timer tick for 2 s) at RIP ");
     crate::serial::bc_hex(rip);
+    crate::serial::bc(" rflags ");
+    crate::serial::bc_hex(rflags);
+    crate::serial::bc(" cs ");
+    crate::serial::bc_hex(cs);
+    crate::serial::bc(" lvt ");
+    crate::serial::bc_hex(lvt as u64);
+    crate::serial::bc(" ccr ");
+    crate::serial::bc_hex(ccr as u64);
     crate::serial::bc("\n");
     true
+}
+
+/// Full 64-bit RIP of the stall (8 bytes) and its flags byte (see `answer_stall_probe`).
+const REG_STALL_FULL_RIP: u8 = 0x70;
+const REG_STALL_FLAGS: u8 = 0x78;
+/// First 4 bytes of the name of the task the dark core was running (written by the heartbeat
+/// before it sends the NMI).
+const REG_STALL_TASK: u8 = 0x79;
+
+/// From the heartbeat, just before probing: who the dark core's current task is.
+pub fn note_stall_task(name: &[u8], pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        for i in 0..4u8 {
+            write_reg(REG_STALL_TASK + i, name.get(i as usize).copied().unwrap_or(0));
+        }
+        write_reg(REG_STALL_TASK + 4, pid.min(255) as u8);
+    });
 }
 
 // Stages, in the order exec walks them. Ordered on purpose: the value is "furthest point
@@ -581,6 +622,28 @@ pub fn report_and_clear() -> Option<Death> {
             (stall >> 28).saturating_sub(1), stall & 0x0FFF_FFFF);
         say!("[STALL-NMI]   (addr2line -f -e target/x86_64-unknown-none/release/nyx-kernel <RIP>)");
         unsafe {
+            let flags = read_reg(REG_STALL_FLAGS);
+            if flags & 0x80 != 0 {
+                let mut rip = 0u64;
+                for i in 0..8u8 { rip |= (read_reg(REG_STALL_FULL_RIP + i) as u64) << (i * 8); }
+                let mut nm = [0u8; 4];
+                for i in 0..4u8 { nm[i as usize] = read_reg(REG_STALL_TASK + i); }
+                let pid = read_reg(REG_STALL_TASK + 4);
+                let name = core::str::from_utf8(&nm).unwrap_or("????").trim_end_matches('\0');
+                let iff = flags & 1 != 0;
+                let cpl = (flags >> 1) & 3;
+                say!("[STALL-NMI]   full RIP {:#x}  IF={}  CPL={}  timer: lvt-masked={} count-zero={}  task \"{}\" (pid {})",
+                    rip, iff as u8, cpl, (flags >> 3) & 1, (flags >> 4) & 1, name, pid);
+                if !iff {
+                    say!("[STALL-NMI]   => interrupts were OFF: a loop or lock in {} code.",
+                        if cpl == 3 { "user (?!)" } else { "kernel" });
+                } else {
+                    say!("[STALL-NMI]   => interrupts were ON: the core was running but its TIMER was not");
+                    say!("[STALL-NMI]      delivering ticks (masked / stopped / lost EOI), so it never re-entered schedule().");
+                }
+                for i in 0..8u8 { write_reg(REG_STALL_FULL_RIP + i, 0); }
+                write_reg(REG_STALL_FLAGS, 0);
+            }
             for r in REG_STALL_RIP.iter() {
                 write_reg(*r, 0);
             }

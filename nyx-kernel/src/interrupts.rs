@@ -964,15 +964,59 @@ fn fd_readiness(fd: &FileDescriptor) -> (bool, bool, bool) {
     }
 }
 
+/// Socket buffer sizes (every stack). The TCP RX buffer IS the receive window, and one window per
+/// round trip is a connection's throughput ceiling: 32 KiB over a ~30 ms Wi-Fi path to the
+/// internet capped every download at ~1 MB/s. 128 KiB (smoltcp negotiates window scaling above
+/// 64 KiB) lifts that to ~4 MB/s per connection, about what the link carries. TX stays modest:
+/// uploads are small, and every byte here is kernel heap (64 MiB total). UDP held 2 KiB in all.
+const TCP_RX_BUF: usize = 128 * 1024;
+const TCP_TX_BUF: usize = 64 * 1024;
+const UDP_PKTS: usize = 16;
+const UDP_BYTES: usize = 16 * 1024;
+
 /// Give up the CPU while waiting for readiness to change.
 ///
 /// SYSCALL clears IF, so the `enable()` is not optional: without it this yields with interrupts
 /// masked and the timer that would wake us never fires — the machine freezes, mouse included.
 /// This is the idiom the socket paths already use; it is copied rather than reinvented.
-#[inline]
+///
+/// ★ Adaptive: yield for the first 2 ms of a wait, then NAP 1 ms per round. A bare `int 0x41`
+/// returns immediately when nothing else on the core is runnable, so every task parked in `poll`
+/// or a socket read used to spin its core at 100% for as long as it waited — a browser with
+/// several threads in `poll` kept several cores flat out doing nothing, which is heat, and every
+/// round also re-polled the Wi-Fi stack, contending its locks. The short spin keeps quick
+/// hand-offs (local IPC) instant; anything slower than 2 ms costs at most +1 ms latency.
+///
+/// The "wait" is tracked per core: consecutive calls by the same pid less than 3 ms apart are one
+/// wait. Touched only by the current core with interrupts masked.
 unsafe fn readiness_yield() {
+    static mut STREAK: [(u64, u64, u64); 64] = [(0, 0, 0); 64]; // (pid, wait start, last call)
+    let now = crate::time::UPTIME_MS.load(Ordering::Relaxed);
+    let mut nap = false;
+    if GsBase::read().as_u64() != 0 {
+        let percpu = crate::percpu::current();
+        let core = percpu.logical_id as usize % 64;
+        let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+        if curr_idx < percpu.scheduler.tasks.len() {
+            let pid = percpu.scheduler.tasks[curr_idx].pid;
+            let s = &mut *core::ptr::addr_of_mut!(STREAK[core]);
+            let start = if s.0 == pid && now.saturating_sub(s.2) <= 2 { s.1 } else { now };
+            *s = (pid, start, now);
+            if now.saturating_sub(start) >= 2 {
+                // The nanosleep pattern: deadline + reason BEFORE `Blocked` (M2-T3).
+                let t = &mut percpu.scheduler.tasks[curr_idx];
+                t.wake_tsc = now + 1;
+                t.wait_reason = crate::scheduler::WaitReason::Timer;
+                core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                t.state = crate::scheduler::TaskState::Blocked;
+                nap = true;
+            }
+        }
+    }
     x86_64::instructions::interrupts::enable();
-    core::arch::asm!("int 0x41");
+    if !(nap && abort_block_if_killed()) {
+        core::arch::asm!("int 0x41");
+    }
     x86_64::instructions::interrupts::disable();
 }
 
@@ -1320,7 +1364,8 @@ extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
                 None => 255,
             }
         };
-        if crate::postmortem::answer_stall_probe(apic, logical, _frame.instruction_pointer.as_u64()) {
+        if crate::postmortem::answer_stall_probe(apic, logical, _frame.instruction_pointer.as_u64(),
+            _frame.cpu_flags, _frame.code_segment) {
             crate::tlb::service();
             return;
         }
@@ -8674,11 +8719,7 @@ fn sys_read_kernel(fd: usize, buf_ptr: *mut u8, len: usize) -> isize {
                             }
 
                             // Yield thread safely while waiting for new hardware frames
-                            unsafe {
-                                x86_64::instructions::interrupts::enable();
-                                core::arch::asm!("int 0x41");
-                                x86_64::instructions::interrupts::disable();
-                            }
+                            unsafe { readiness_yield(); }
                         }
                     }
                 }
@@ -8863,11 +8904,7 @@ fn sys_write_kernel(fd: usize, buf_ptr: *const u8, len: usize) -> isize {
                                 return EINTR as isize;
                             }
 
-                            unsafe {
-                                x86_64::instructions::interrupts::enable();
-                                core::arch::asm!("int 0x41");
-                                x86_64::instructions::interrupts::disable();
-                            }
+                            unsafe { readiness_yield(); }
                         }
                     }
                 }
@@ -8942,11 +8979,7 @@ fn udp_recv_wait(
             if now.saturating_sub(start_ms) >= timeout_ms { return Err(EAGAIN as isize); }
         }
         if unsafe { signal_would_interrupt() } { return Err(EINTR as isize); }
-        unsafe {
-            x86_64::instructions::interrupts::enable();
-            core::arch::asm!("int 0x41");
-            x86_64::instructions::interrupts::disable();
-        }
+        unsafe { readiness_yield(); }
     }
 }
 
@@ -9067,13 +9100,13 @@ fn move_to_loopback(m: &Arc<Mutex<KernelSocket>>) -> i64 {
     // Same buffer sizes as sys_socket. A UDP socket keeps its port (bind may change it next).
     let fresh = crate::drivers::net::with_sockets(NetStack::Loopback, 0, |set| match kind {
         SocketKind::Tcp(_) => {
-            let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-            let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+            let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_RX_BUF]);
+            let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_TX_BUF]);
             SocketKind::Tcp(set.add(smoltcp::socket::tcp::Socket::new(rx, tx)))
         }
         SocketKind::Udp(_) => {
-            let rx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
-            let tx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
+            let rx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; UDP_PKTS], alloc::vec![0; UDP_BYTES]);
+            let tx = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; UDP_PKTS], alloc::vec![0; UDP_BYTES]);
             let mut s = smoltcp::socket::udp::Socket::new(rx, tx);
             let _ = s.bind(port);
             SocketKind::Udp(set.add(s))
@@ -9426,8 +9459,8 @@ const TCP_LISTEN_POOL_MAX: usize = 4;
 
 /// One fresh smoltcp TCP socket in `listen(port)`, or None if smoltcp refuses (port 0).
 fn new_tcp_listener(set: &mut smoltcp::iface::SocketSet<'static>, port: u16) -> Option<smoltcp::iface::SocketHandle> {
-    let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-    let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+    let rx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_RX_BUF]);
+    let tx = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_TX_BUF]);
     let mut s = smoltcp::socket::tcp::Socket::new(rx, tx);
     if s.listen(port).is_err() { return None; }
     Some(set.add(s))
@@ -9786,13 +9819,13 @@ pub extern "C" fn sys_socket(_domain: u64, _typ: u64, _protocol: u64) -> i64 {
 
     let handle = crate::drivers::net::with_sockets(stack, gen, |sockets| {
         if clean_type == 1 {
-            let rx_buffer = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
-            let tx_buffer = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; 32768]);
+            let rx_buffer = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_RX_BUF]);
+            let tx_buffer = smoltcp::socket::tcp::SocketBuffer::new(alloc::vec![0; TCP_TX_BUF]);
             let socket = smoltcp::socket::tcp::Socket::new(rx_buffer, tx_buffer);
             sockets.add(socket)
         } else {
-            let rx_buffer = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
-            let tx_buffer = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; 8], alloc::vec![0; 2048]);
+            let rx_buffer = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; UDP_PKTS], alloc::vec![0; UDP_BYTES]);
+            let tx_buffer = smoltcp::socket::udp::PacketBuffer::new(alloc::vec![smoltcp::socket::udp::PacketMetadata::EMPTY; UDP_PKTS], alloc::vec![0; UDP_BYTES]);
             let mut socket = smoltcp::socket::udp::Socket::new(rx_buffer, tx_buffer);
             let _ = socket.bind(local_port);
             sockets.add(socket)
@@ -9947,11 +9980,7 @@ pub extern "C" fn sys_connect(fd: usize, addr_ptr: *const u8, addr_len: usize, t
                 }
 
                 // Yield the CPU core to other threads while waiting for the network card interrupt
-                unsafe {
-                    x86_64::instructions::interrupts::enable();
-                    core::arch::asm!("int 0x41");
-                    x86_64::instructions::interrupts::disable();
-                }
+                unsafe { readiness_yield(); }
             }
         }
         return 0;
@@ -10189,11 +10218,7 @@ pub extern "C" fn sys_dns_resolve(hostname_ptr: usize, hostname_len: usize) -> u
         }
 
         // Sleep the thread via the Scheduler Gateway
-        unsafe {
-            x86_64::instructions::interrupts::enable();
-            core::arch::asm!("int 0x41");
-            x86_64::instructions::interrupts::disable();
-        }
+        unsafe { readiness_yield(); }
     }
     } // end of one attempt
 

@@ -203,6 +203,18 @@ pub fn send_nmi_to(target_apic_id: u32) {
     }
 }
 
+/// THIS core's local-APIC timer: `(LVT timer register, current count)`. For the stall probe: a
+/// masked LVT (bit 16) or a current count stuck at 0 means the core stopped taking ticks because
+/// its TIMER stopped, not because it is spinning with interrupts off. NMI-safe (two MMIO reads).
+pub fn timer_state() -> (u32, u32) {
+    let apic_virt = unsafe { LOCAL_APIC_VIRT };
+    if apic_virt == 0 { return (0, 0); }
+    unsafe {
+        (core::ptr::read_volatile((apic_virt + LVT_TIMER) as *const u32),
+         core::ptr::read_volatile((apic_virt + TIMER_CURRENT_COUNT) as *const u32))
+    }
+}
+
 pub fn init_ap() {
     let apic_virt = get_apic_virt_base();
     unsafe {

@@ -34,6 +34,11 @@ pub static BACKBUFFER_PHYS_ADDR: AtomicU64 = AtomicU64::new(0);
 pub const BLT_FENCE_TIMEOUT_US: u64 = 100_000;
 /// Count of BLT fence timeouts, used only to rate-limit the log line.
 pub static BLT_HANGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Times `wake_up_gpu` gave up waiting for the blitter forcewake ack (it used to wait forever).
+pub static FORCEWAKE_BLT_TIMEOUTS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Forcewake ack budget. Linux allows 50 ms (FORCEWAKE_ACK_TIMEOUT_MS); waking out of RC6 can take
+/// longer than a ring operation, so this is deliberately not RING_TIMEOUT_US (5 ms).
+pub const FORCEWAKE_ACK_TIMEOUT_US: u64 = 50_000;
 
 // --- PRM Verified Registers ---
 pub const BLT_RING_TAIL: u32 = 0x22030;
@@ -151,10 +156,23 @@ impl IntelGpuDriver {
         write_volatile((self.mmio_base + offset as u64) as *mut u32, value);
     }
 
+    /// ★ Time-bounded, like every other GPU wait. It was the one loop with NO exit: a GT that never
+    /// acks (wedged after a render hang/reset, or mid-RC6 transition) left the calling core spinning
+    /// here forever — inside a syscall, interrupts masked, at full power. That is precisely the
+    /// Dell's death: a core goes dark at the first burst of activity after an idle spell (the GT had
+    /// parked), the machine heats to the 95 C trip, and nothing is logged. On timeout we carry on;
+    /// the blitter's own ring wait then times out and reports the hang.
     pub unsafe fn wake_up_gpu(&self) {
         self.write_reg(FORCEWAKE_BLT, 0x00010001);
+        let deadline = render::SpinDeadline::new(FORCEWAKE_ACK_TIMEOUT_US);
         while (self.read_reg(FORCEWAKE_ACK_BLT) & 1) == 0 {
             core::hint::spin_loop();
+            if deadline.expired() {
+                FORCEWAKE_BLT_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::serial_println!("[INTEL GPU] WARN: blitter forcewake ack timeout (ack={:#x})",
+                    self.read_reg(FORCEWAKE_ACK_BLT));
+                break;
+            }
         }
     }
 
@@ -215,9 +233,23 @@ impl IntelGpuDriver {
     /// One second of idle costs nothing in latency terms and still captures all the heat: the machine
     /// cooks when it is left alone for minutes, not between two frames.
     pub unsafe fn maybe_park_gpu(&mut self) {
+        use core::sync::atomic::Ordering;
         if !GPU_POWER_SAVE || self.gpu_parked { return; }
-        let now = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
+        let now = crate::time::UPTIME_MS.load(Ordering::Relaxed);
         if now.saturating_sub(self.last_gpu_active_ms) < GPU_PARK_IDLE_MS { return; }
+        // ★ The RENDER engine has to be idle too, and provably not mid-draw. Parking used to look
+        // only at blitter activity, then drop the render forcewake from this (thermal) task while a
+        // composite or glyph run could be executing on another core: the GT entered RC6 under a live
+        // draw and it hung in the pixel stage — the "[SCENE] HUNG last_progress=0x20" that opens
+        // every boot's first burst of activity. Holding RENDER_ENGINE (try_lock: never block here)
+        // excludes an in-flight draw; draws wait for their fence before releasing it.
+        if now.saturating_sub(render::LAST_RENDER_MS.load(Ordering::Relaxed)) < GPU_PARK_IDLE_MS {
+            return;
+        }
+        let _render = match render::RENDER_ENGINE.try_lock() {
+            Some(g) => g,
+            None => return, // a draw is in progress; try again next second
+        };
         self.gpu_parked = true;
         self.park_gpu();
     }

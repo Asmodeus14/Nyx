@@ -4020,7 +4020,11 @@ impl smoltcp::phy::Device for IntelWifiDriver {
         // 32 puts the ceiling just above that, leaving the socket buffer as the binding constraint
         // (as it should be) with the ring still an order of magnitude larger than anything that can
         // be in flight.
-        caps.max_burst_size = Some(32);
+        //
+        // 2026-12-18: the TCP receive buffer grew to 128 KiB (interrupts.rs TCP_RX_BUF), ~90
+        // segments. 96 x 1460 = 140 KB keeps the socket buffer the binding limit, and 90 segments
+        // in flight still fit the 128-buffer RX ring with the driver draining it every poll.
+        caps.max_burst_size = Some(96);
         caps
     }
 }
