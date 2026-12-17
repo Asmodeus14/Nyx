@@ -71,9 +71,45 @@ use x86_64::structures::DescriptorTablePointer;
 use x86_64::PrivilegeLevel;
 
 // ==========================================
-// BAKED-IN TINY APP TARBALL
+// THE INITRD: A BOOTLOADER RAMDISK
 // ==========================================
-pub static INITRD_TAR: &[u8] = include_bytes!("initrd.tar");
+// The app/font tarball used to be `include_bytes!`'d into this ELF, making the kernel ~121 MB of
+// data with a few MB of code, all of it held in kernel memory for life. It now ships the way
+// Linux ships an initramfs: as a separate file (`ramdisk`) on the boot image, which the UEFI stage
+// of the bootloader loads into physically contiguous memory and reports in BootInfo. Its frames are
+// marked non-Usable in the memory map, so the frame allocator never hands them out.
+// Set once in kernel_main, before any other core or task exists.
+static INITRD: spin::Once<&'static [u8]> = spin::Once::new();
+
+/// The initrd tarball, or an empty slice if the boot image carried no ramdisk.
+pub fn initrd() -> &'static [u8] {
+    INITRD.get().copied().unwrap_or(&[])
+}
+
+/// Locate the ramdisk through the physical-memory window rather than the bootloader's own
+/// `Dynamic` mapping of it: that mapping can land in the lower half, whose top-level entries every
+/// user address space shares. UEFI loads the file into one contiguous allocation; that is checked,
+/// not assumed, and a non-contiguous load falls back to the bootloader's mapping.
+fn locate_initrd(mapper: &x86_64::structures::paging::OffsetPageTable, ramdisk_addr: Option<u64>, ramdisk_len: u64, phys_offset: VirtAddr) -> &'static [u8] {
+    use x86_64::structures::paging::Translate;
+    let (Some(virt), len) = (ramdisk_addr, ramdisk_len as usize) else {
+        return &[];
+    };
+    if len == 0 {
+        return &[];
+    }
+    let first = mapper.translate_addr(VirtAddr::new(virt));
+    let last = mapper.translate_addr(VirtAddr::new(virt + len as u64 - 1));
+    match (first, last) {
+        (Some(p0), Some(p1)) if p1.as_u64() - p0.as_u64() == len as u64 - 1 => unsafe {
+            core::slice::from_raw_parts((phys_offset.as_u64() + p0.as_u64()) as *const u8, len)
+        },
+        _ => {
+            crate::serial_println!("[BOOT] ramdisk is not physically contiguous; using the bootloader mapping");
+            unsafe { core::slice::from_raw_parts(virt as *const u8, len) }
+        }
+    }
+}
 
 pub static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
@@ -198,6 +234,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     unsafe { crate::memory::PHYS_MEM_OFFSET = phys_mem_offset.as_u64(); }
     
     let mut mapper = unsafe { memory::init(phys_mem_offset, &boot_info.memory_regions) };
+    let rd = locate_initrd(&mapper, boot_info.ramdisk_addr.into_option(), boot_info.ramdisk_len, phys_mem_offset);
+    crate::serial_println!("[BOOT] initrd: ramdisk of {} KiB", (rd.len() / 1024) as u32);
+    INITRD.call_once(|| rd);
     allocator::init_heap(&mut mapper, &mut memory::MEMORY_MANAGER.lock().as_mut().unwrap().frame_allocator).unwrap();
 
     // Who is this machine? Read-only, and needed before anything vendor-specific runs — the fan
@@ -340,7 +379,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                 // single longest step in boot, and a rule that does not move across it is a rule
                 // that appears to have stopped.
                 crate::boot_screen::milestone(crate::boot_screen::Milestone::Filesystem);
-                crate::installer::extract_tar_to_ext4(INITRD_TAR);
+                let tar = initrd();
+                if tar.is_empty() {
+                    // Boot anyway: the disk keeps whatever an earlier boot installed.
+                    crate::vga_println!("[BOOT] WARNING: no initrd ramdisk on the boot image; apps not refreshed");
+                } else {
+                    crate::installer::extract_tar_to_ext4(tar);
+                }
                 crate::boot_screen::milestone(crate::boot_screen::Milestone::Applications);
                 
             } else {

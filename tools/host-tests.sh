@@ -25,7 +25,7 @@ TESTED=(
 
 # Members that are NOT host-tested, each with the reason. Keep the reason current.
 declare -A EXCLUDED=(
-  [nyx-kernel]="targets x86_64-unknown-none and embeds initrd.tar; its pure #[cfg(test)] modules run below"
+  [nyx-kernel]="targets x86_64-unknown-none (the initrd ships as a bootloader ramdisk); its pure #[cfg(test)] modules run below"
   [runner]="no tests; builds the UEFI bootloader image (x86_64-unknown-uefi), slow and not a test"
   [nyx-init]="no_std ring-3 binary: duplicate panic_impl lang item on the host"
   [shell]="no_std ring-3 binary: duplicate panic_impl lang item on the host"

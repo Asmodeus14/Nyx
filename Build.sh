@@ -344,8 +344,11 @@ fi
 cd build_initrd
 tar -cf ../initrd.tar apps fonts etc $( [ -d share ] && echo share )
 cd ..
-cp initrd.tar nyx-kernel/src/initrd.tar
-touch nyx-kernel/src/main.rs
+# ★ The tarball is NOT compiled into the kernel any more: tools/runner attaches it to the boot
+# image as the bootloader's ramdisk (a separate file the UEFI stage loads), the way Linux ships an
+# initramfs. A stale copy inside the kernel source tree would only invite someone to re-embed it.
+rm -f nyx-kernel/src/initrd.tar
+export NYX_RAMDISK="$PWD/initrd.tar"
 
 echo "=========================================="
 echo "         Compiling NyxOS Kernel           "

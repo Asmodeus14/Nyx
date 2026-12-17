@@ -8,7 +8,22 @@ fn main() {
 
     // 1. Create UEFI Image (Required for Dell G3 GPT)
     let image_path = kernel_path.with_extension("efi.img");
-    let boot = UefiBoot::new(&kernel_path);
+    let mut boot = UefiBoot::new(&kernel_path);
+    // The initrd (apps, fonts, etc) ships as the bootloader's RAMDISK: a separate `ramdisk` file
+    // next to the kernel on the FAT partition, which the UEFI stage loads and reports in BootInfo
+    // (as Linux ships an initramfs). It used to be include_bytes!'d into the kernel ELF.
+    // Build.sh sets NYX_RAMDISK; without it the image boots with no initrd (the kernel warns).
+    match env::var("NYX_RAMDISK") {
+        Ok(p) if !p.is_empty() => {
+            let rd = PathBuf::from(&p);
+            let len = std::fs::metadata(&rd)
+                .unwrap_or_else(|e| panic!("NYX_RAMDISK={}: {}", rd.display(), e))
+                .len();
+            println!("RAMDISK: {} ({} KiB)", rd.display(), len / 1024);
+            boot.set_ramdisk(&rd);
+        }
+        _ => println!("RAMDISK: none (NYX_RAMDISK unset) — the image will carry no initrd"),
+    }
     boot.create_disk_image(&image_path).expect("Failed to create UEFI image");
 
     println!("--------------------------------------------------");
