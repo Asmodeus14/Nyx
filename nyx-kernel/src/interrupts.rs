@@ -1311,6 +1311,20 @@ pub fn halt_other_cores() {
 /// that holds the serial lock, the heap lock or the scheduler.
 extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
     let apic = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
+    // Stall probe first (postmortem::REG_STALL_RIP): the heartbeat NMIs a core that stopped taking
+    // ticks, to learn where it is spinning. A pending TLB shootdown is still serviced below.
+    {
+        let logical = unsafe {
+            match &crate::percpu::PER_CPU {
+                Some(cores) => cores.iter().position(|c| c.apic_id as u64 == apic).unwrap_or(255) as u8,
+                None => 255,
+            }
+        };
+        if crate::postmortem::answer_stall_probe(apic, logical, _frame.instruction_pointer.as_u64()) {
+            crate::tlb::service();
+            return;
+        }
+    }
     if PANIC_IN_PROGRESS.load(core::sync::atomic::Ordering::SeqCst) {
         // Every other core arrives here at the same instant, and bc() writes byte by byte, so the
         // lines interleaved into garbage on the first run. Take turns with a lock-free flag. The
@@ -7832,6 +7846,20 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                 }
                 crate::serial_println!("[SELFTEST] double free was NOT detected");
                 frame.rax = EINVAL as u64;
+                return;
+            }
+            if arg1 == 0x4E59_5846 && arg2 == 2 {
+                // Stall-probe self-test (`fault stall`): spin THIS core with interrupts masked for
+                // 4 s, the shape of the Dell's wedge. The heartbeat must notice the dark core, NMI
+                // it, and log/record "[STALL-NMI] core N ... at RIP" pointing into this loop.
+                crate::serial_println!("[SELFTEST] stall-probe self-test: 4 s spin with interrupts masked");
+                let mhz = crate::time::TSC_MHZ.load(Ordering::Relaxed).max(1);
+                let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+                while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0) < mhz * 1_000_000 * 4 {
+                    core::hint::spin_loop();
+                }
+                crate::serial_println!("[SELFTEST] stall-probe self-test: spin over");
+                frame.rax = 0;
                 return;
             }
             if arg1 == 0x4E59_5846 { // "NYXF"

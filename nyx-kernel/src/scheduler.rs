@@ -396,6 +396,8 @@ static HB_TICK: AtomicU64 = AtomicU64::new(0);
 /// its entry stops advancing, while other cores keep beating. That is precisely the signature to
 /// look for, and it is invisible to a per-core snapshot.
 static HB_CORE_LAST_MS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+/// Logical cores already sent a stall-probe NMI this boot (see the heartbeat).
+static HB_PROBED: AtomicU64 = AtomicU64::new(0);
 
 /// Block the calling KERNEL task for `ms`, then return.
 ///
@@ -830,6 +832,23 @@ impl Scheduler {
                     let seen = HB_CORE_LAST_MS[c].load(Ordering::Relaxed);
                     if seen != 0 && current_ms.saturating_sub(seen) < 2000 {
                         alive |= 1 << c;
+                    } else if seen != 0 && HB_PROBED.load(Ordering::Relaxed) & (1 << c) == 0 {
+                        // ★ STALL PROBE: this core has taken no tick for 2 s — spinning with
+                        // interrupts masked. Ask it, by NMI (which IF cannot block), where it is;
+                        // its handler records the RIP in CMOS (postmortem::answer_stall_probe) so
+                        // the next boot can name the loop. Once per core per boot.
+                        HB_PROBED.fetch_or(1 << c, Ordering::Relaxed);
+                        unsafe {
+                            if let Some(cores) = &crate::percpu::PER_CPU {
+                                if let Some(pc) = cores.get(c) {
+                                    let apic = pc.apic_id as u64;
+                                    if apic < 64 {
+                                        crate::postmortem::STALL_PROBE.fetch_or(1 << apic, Ordering::AcqRel);
+                                        crate::apic::send_nmi_to(pc.apic_id);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

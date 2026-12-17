@@ -124,6 +124,40 @@ fn lock_site_name(s: u8) -> &'static str {
 /// kernel's own `mark`.
 const REG_USER_MARK: u8 = 0x68;
 
+/// ★ STALL PROBE: where a wedged core WAS. When the heartbeat sees a core go dark (no timer tick
+/// for 2 s — spinning with interrupts masked), it sends that core an NMI, which arrives regardless
+/// of IF, and the NMI handler writes the interrupted instruction pointer here. It survives the
+/// power-off that follows (on the Dell: the thermal trip at 95 C, because a core spinning flat out
+/// is what heats it), and the next boot prints it for `addr2line` against the kernel ELF.
+/// One u32 in four free bytes: low 28 bits of RIP (the kernel lives below 0x1000_0000) | (logical
+/// core + 1) << 28. 0 = nothing recorded.
+const REG_STALL_RIP: [u8; 4] = [0x6B, 0x6C, 0x6E, 0x6F];
+
+/// APIC-ID bits of cores the heartbeat has asked to report (the NMI handler checks and clears).
+pub static STALL_PROBE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// From the NMI handler: if this core was probed, record where it was and return true.
+/// Lock-free and allocation-free (NMI context).
+pub fn answer_stall_probe(apic_id: u64, logical: u8, rip: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    let bit = if apic_id < 64 { 1u64 << apic_id } else { return false };
+    if STALL_PROBE.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+        return false;
+    }
+    let v: u32 = ((logical as u32 + 1) << 28) | (rip as u32 & 0x0FFF_FFFF);
+    unsafe {
+        for (i, r) in REG_STALL_RIP.iter().enumerate() {
+            write_reg(*r, (v >> (i * 8)) as u8);
+        }
+    }
+    crate::serial::bc("\n[STALL-NMI] core ");
+    crate::serial::bc_hex(logical as u64);
+    crate::serial::bc(" was wedged (no timer tick for 2 s) at RIP ");
+    crate::serial::bc_hex(rip);
+    crate::serial::bc("\n");
+    true
+}
+
 // Stages, in the order exec walks them. Ordered on purpose: the value is "furthest point
 // reached", so the report names the last thing that worked and the first thing that did not.
 pub const PM_IDLE: u8 = 0; // nothing in flight — a clean run leaves this behind
@@ -532,6 +566,25 @@ pub fn report_and_clear() -> Option<Death> {
     } else {
         say!("[HEARTBEAT] no heartbeat recorded (first boot with this build, or it died before the");
         say!("[HEARTBEAT] scheduler ever ran a full second).");
+    }
+
+    // Where a wedged core was, if the heartbeat caught one (see REG_STALL_RIP).
+    let stall: u32 = unsafe {
+        let mut v = 0u32;
+        for (i, r) in REG_STALL_RIP.iter().enumerate() {
+            v |= (read_reg(*r) as u32) << (i * 8);
+        }
+        v
+    };
+    if stall != 0 {
+        say!("[STALL-NMI] last run: core {} was wedged with interrupts masked, executing at RIP {:#x}",
+            (stall >> 28).saturating_sub(1), stall & 0x0FFF_FFFF);
+        say!("[STALL-NMI]   (addr2line -f -e target/x86_64-unknown-none/release/nyx-kernel <RIP>)");
+        unsafe {
+            for r in REG_STALL_RIP.iter() {
+                write_reg(*r, 0);
+            }
+        }
     }
 
     if magic != MAGIC || (stage == PM_IDLE && why == WHY_NONE) {

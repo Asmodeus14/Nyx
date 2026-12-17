@@ -185,6 +185,24 @@ pub fn send_nmi_all_others() {
     }
 }
 
+/// NMI to ONE core (the stall probe in scheduler.rs). Same encoding as `send_nmi_all_others` with a
+/// physical destination instead of the shorthand. Lock-free; bounded wait on delivery status.
+pub fn send_nmi_to(target_apic_id: u32) {
+    let apic_virt = unsafe { LOCAL_APIC_VIRT };
+    if apic_virt == 0 { return; }
+    unsafe {
+        let icr_low = (apic_virt + ICR_LOW) as *mut u32;
+        let icr_high = (apic_virt + ICR_HIGH) as *mut u32;
+        let mut spins = 0u32;
+        while core::ptr::read_volatile(icr_low) & (1 << 12) != 0 && spins < 100_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        write_volatile(icr_high, target_apic_id << 24);
+        write_volatile(icr_low, (1 << 14) | (0b100 << 8));
+    }
+}
+
 pub fn init_ap() {
     let apic_virt = get_apic_virt_base();
     unsafe {

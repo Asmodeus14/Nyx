@@ -4107,6 +4107,15 @@ impl NyxApp for TerminalApp {
                             unsafe { core::arch::asm!("ud2", options(noreturn)) };
                         }
                     }
+                    "stall" => {
+                        // In a forked child, so the 4 s interrupts-off spin freezes a core, not
+                        // this window. The heartbeat should catch it: "[STALL-NMI] core N ...".
+                        self.output_history.push_str("Forking a child to spin a core with interrupts off for 4 s...\n");
+                        if sys_fork() == 0 {
+                            syscall(555, 0x4E59_5846, 2, 0, 0, 0, 0);
+                            sys_exit(0);
+                        }
+                    }
                     "panic" => {
                         // No fork: the point is to kill the KERNEL and see the red screen.
                         self.output_history.push_str("Panicking the kernel. Power cycle after.\n");
