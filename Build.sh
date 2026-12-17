@@ -295,6 +295,15 @@ if [ "${NYX_LADYBIRD_DEPS:-1}" = 1 ]; then
   echo "[ladybird-deps] Ladybird tests: $(ls build_initrd/apps/HelloC.nyx/ | grep -c '^Test')"
 fi
 
+# The Ladybird browser bundle -> /mnt/nvme/ladybird. ONE multi-call executable (~120 MB) with its
+# helpers as hard links (ports/ladybird/stage-bundle.sh). Shipped when a Ladybird build exists;
+# NYX_LADYBIRD_BROWSER=0 leaves it out (and keeps the ramdisk ~120 MB smaller).
+if [ "${NYX_LADYBIRD_BROWSER:-1}" != 0 ] && [ -x "$HOME/ladybird/Build/nyx/bin/Ladybird" ]; then
+  bash ports/ladybird/stage-bundle.sh build_initrd/ladybird     || { rm -rf build_initrd/ladybird; echo "  (ladybird-bundle FAILED - not shipped)"; }
+else
+  echo "[ladybird-bundle] skipped (no ~/ladybird/Build/nyx/bin/Ladybird, or NYX_LADYBIRD_BROWSER=0)"
+fi
+
 mkdir -p build_initrd/fonts
 cp libs/meridian/fonts/*.ttf build_initrd/fonts/
 cp libs/meridian/fonts/LICENSE-*.txt build_initrd/fonts/
@@ -342,7 +351,7 @@ fi
 # under /mnt/nvme, so it needed no change — but an archive that lists only `apps` silently ships a
 # system with no typefaces and no credentials.
 cd build_initrd
-tar -cf ../initrd.tar apps fonts etc $( [ -d share ] && echo share )
+tar -cf ../initrd.tar apps fonts etc $( [ -d share ] && echo share ) $( [ -d ladybird ] && echo ladybird )
 cd ..
 # ★ The tarball is NOT compiled into the kernel any more: tools/runner attaches it to the boot
 # image as the bootloader's ramdisk (a separate file the UEFI stage loads), the way Linux ships an

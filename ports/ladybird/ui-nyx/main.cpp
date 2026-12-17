@@ -107,7 +107,37 @@ private:
 
 }
 
+// The helper services' own entry points, compiled into this binary with `ladybird_main` renamed
+// (see CMakeLists.txt: one multi-call binary for every Ladybird process).
+ErrorOr<int> nyx_WebContent_main(Main::Arguments);
+ErrorOr<int> nyx_RequestServer_main(Main::Arguments);
+ErrorOr<int> nyx_ImageDecoder_main(Main::Arguments);
+ErrorOr<int> nyx_WebWorker_main(Main::Arguments);
+ErrorOr<int> nyx_Compositor_main(Main::Arguments);
+
+static ErrorOr<int> browser_main(Main::Arguments);
+
 ErrorOr<int> ladybird_main(Main::Arguments arguments)
+{
+    // Which process are we? libexec/<Service> is a hard link to this file, and Ladybird execs a
+    // helper by that path, so argv[0]'s basename names the service. Anything else is the browser.
+    StringView self = arguments.argc > 0 ? StringView { arguments.argv[0], strlen(arguments.argv[0]) } : ""sv;
+    if (auto slash = self.find_last('/'); slash.has_value())
+        self = self.substring_view(*slash + 1);
+    if (self == "WebContent"sv)
+        return nyx_WebContent_main(arguments);
+    if (self == "RequestServer"sv)
+        return nyx_RequestServer_main(arguments);
+    if (self == "ImageDecoder"sv)
+        return nyx_ImageDecoder_main(arguments);
+    if (self == "WebWorker"sv)
+        return nyx_WebWorker_main(arguments);
+    if (self == "Compositor"sv)
+        return nyx_Compositor_main(arguments);
+    return browser_main(arguments);
+}
+
+static ErrorOr<int> browser_main(Main::Arguments arguments)
 {
 #if defined(LADYBIRD_BINARY_PATH)
     auto app = TRY(Ladybird::Application::create(arguments, LADYBIRD_BINARY_PATH));
