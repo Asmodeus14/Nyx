@@ -2317,6 +2317,30 @@ fn rtc_packed_to_unix(p: u64) -> i64 {
     days * 86400 + hour * 3600 + min * 60 + sec
 }
 
+/// Boot-time clock floor: never believe a hardware clock that reads earlier than this kernel's
+/// build. (systemd does the same with its build date; Android too.)
+///
+/// The Dell's RTC comes back at 2024 after every power cycle, and a clock in the past fails every
+/// https:// certificate as "not valid yet" until someone runs `time sync`. Starting from the build
+/// time instead is right to within however old the image is — and almost every live certificate
+/// was issued before the build, so HTTPS works from boot. A real sync (WifiAgent runs one as soon
+/// as Wi-Fi is up) then sets the exact time. A clock that is AHEAD is left alone: there is no
+/// trustworthy reference to correct it against before the network is up.
+pub fn apply_clock_floor() {
+    let stamp: i64 = env!("NYX_BUILD_STAMP").parse().unwrap_or(0);
+    let rtc = rtc_packed_to_unix(crate::rtc::read_packed());
+    if stamp <= 0 || rtc <= 0 {
+        return;
+    }
+    if rtc < stamp {
+        REALTIME_OFFSET_SECS.store(stamp - rtc, Ordering::Relaxed);
+        crate::serial_println!(
+            "[TIME] RTC reads {} s before this build; clock starts at the build time until Wi-Fi syncs it",
+            (stamp - rtc) as u64
+        );
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn syscall_dispatcher(frame: &mut SyscallStackFrame) {
     // Bracketed out here for exactly the reason the signal delivery below is: the inner function
@@ -8038,7 +8062,48 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             }
             frame.rax = 0;
         },
-        525 => { 
+        580 => {
+            // SYS_NETLOG(op, ptr, len) — stream the serial log to a PC over UDP (crate::netlog).
+            //   op 0: status into [u64; 5] at ptr: enabled, ipv4 (big-endian u32), port, datagrams
+            //         sent, bytes dropped.
+            //   op 1: target from the string at (ptr, len): "a.b.c.d[:port]" or "broadcast[:port]".
+            //         Turns netlog on and persists it in /mnt/nvme/etc/netlog for the next boot.
+            //   op 2: off (persisted).
+            const CONF: &str = "/mnt/nvme/etc/netlog";
+            match arg1 {
+                0 => {
+                    let (on, ip, port, sent, dropped) = crate::netlog::status();
+                    let v: [u64; 5] = [on as u64, u32::from_be_bytes(ip) as u64, port as u64, sent, dropped];
+                    frame.rax = if crate::uaccess::write_user(arg2, &v) { 0 } else { EFAULT as u64 };
+                }
+                1 => {
+                    let Some(bytes) = crate::uaccess::user_bytes(arg2, (arg3 as usize).min(64)) else {
+                        frame.rax = EFAULT as u64;
+                        return;
+                    };
+                    let text = core::str::from_utf8(&bytes).unwrap_or("");
+                    match crate::netlog::parse_target(text) {
+                        Some((ip, port)) => {
+                            crate::netlog::configure(ip, port);
+                            crate::vfs::VFS.delete_file(CONF); // write_file does not truncate
+                            crate::vfs::VFS.write_file(CONF, text.trim().as_bytes());
+                            crate::serial_println!("[NETLOG] streaming to {}", text.trim());
+                            frame.rax = 0;
+                        }
+                        None => frame.rax = EINVAL as u64,
+                    }
+                }
+                2 => {
+                    crate::netlog::disable();
+                    crate::vfs::VFS.delete_file(CONF);
+                    crate::vfs::VFS.write_file(CONF, b"off");
+                    frame.rax = 0;
+                }
+                _ => frame.rax = EINVAL as u64,
+            }
+        },
+
+        525 => {
             // SYSCALL 525: sys_sleep_ms (THE SELF-HEALING FIX)
             let ms = arg1 as u64;
             let wake_ms = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed) + ms; 

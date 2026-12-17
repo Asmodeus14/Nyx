@@ -75,6 +75,14 @@ impl smoltcp::phy::Device for WiredDriver {
 pub static WIFI_DRIVER: Mutex<Option<crate::drivers::net::iwlwifi::IntelWifiDriver>> = Mutex::new(None);
 pub static WIFI_IFACE: Mutex<Option<Interface>> = Mutex::new(None);
 pub static WIFI_SOCKETS: Mutex<Option<SocketSet<'static>>> = Mutex::new(None);
+/// netlog's UDP socket on each stack (crate::netlog). try_lock only: the polls run masked.
+static WIFI_NETLOG: Mutex<crate::netlog::Slot> = Mutex::new(crate::netlog::Slot::new());
+static WIRED_NETLOG: Mutex<crate::netlog::Slot> = Mutex::new(crate::netlog::Slot::new());
+
+/// Does this interface have a usable (non-0.0.0.0) address yet?
+fn has_address(iface: &smoltcp::iface::Interface) -> bool {
+    iface.ip_addrs().iter().any(|c| !c.address().is_unspecified())
+}
 pub static WIFI_DNS_HANDLE: Mutex<Option<SocketHandle>> = Mutex::new(None);
 /// smoltcp's DHCP client for the WiFi link — the thing that RENEWS the lease.
 ///
@@ -972,6 +980,9 @@ pub fn poll_wifi() {
 
         gate_dns_on_source_address(iface, sockets, *dns_handle, "WIFI");
 
+        if let Some(mut slot) = WIFI_NETLOG.try_lock() {
+            crate::netlog::drain(&mut slot, wifi_iface_gen(), sockets, has_address(iface));
+        }
         driver.rx_budget = WIFI_RX_BUDGET; // bounds this (masked) poll — see poll_network
         let _ = iface.poll(timestamp, driver, sockets);
 
@@ -1183,6 +1194,9 @@ fn poll_network_locked() {
         // DNS query in flight across that moment would reach smoltcp's unguarded unwrap.
         gate_dns_on_source_address(iface, sockets, *dns_handle, "NET");
 
+        if let Some(mut slot) = WIRED_NETLOG.try_lock() {
+            crate::netlog::drain(&mut slot, 0, sockets, has_address(iface));
+        }
         let _ = iface.poll(timestamp, driver, sockets);
 
         //  THE FIX: Extract DHCP config FIRST, drop the lock, THEN apply it!

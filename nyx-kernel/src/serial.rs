@@ -85,6 +85,7 @@ lazy_static! {
 /// The TX-empty wait is BOUNDED. `SerialPort::wait_for_tx_empty` spins forever, so with nothing
 /// attached to COM1 it could become the very hang under investigation.
 pub fn bc(s: &str) {
+    crate::netlog::push(s.as_bytes()); // never blocks: safe from NMI and panic paths
     unsafe {
         let mut data = Port::<u8>::new(0x3F8);
         let mut line_sts = Port::<u8>::new(0x3F8 + 5);
@@ -152,6 +153,9 @@ pub fn _print(args: ::core::fmt::Arguments) {
         // Save a copy in RAM for the userspace UI
         let mut bw = BufWriter;
         let _ = core::fmt::Write::write_fmt(&mut bw, args);
+
+        // ...and for the network (netlog: the Dell has no serial port).
+        let _ = core::fmt::Write::write_fmt(&mut crate::netlog::Writer, args);
     });
 }
 

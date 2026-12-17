@@ -2799,6 +2799,42 @@ impl TerminalApp {
         }
     }
 
+    /// `netlog [<ip>[:port] | broadcast | off]` — stream this machine's serial log (the kernel's
+    /// messages and every program's output) to a PC on the same network, over UDP. Run
+    /// `python tools/netlog.py` on the PC to see it. The setting survives a reboot.
+    fn do_netlog(&mut self, arg: &str) {
+        const SYS_NETLOG: u64 = 580;
+        if arg == "off" {
+            syscall(SYS_NETLOG, 2, 0, 0, 0, 0, 0);
+            self.output_history.push_str("netlog: off\n");
+            return;
+        }
+        if !arg.is_empty() {
+            let rc = syscall(SYS_NETLOG, 1, arg.as_ptr() as u64, arg.len() as u64, 0, 0, 0);
+            if rc != 0 {
+                self.output_history.push_str(
+                    "usage: netlog <ip>[:port] | netlog broadcast | netlog off   (default port 6666)\n",
+                );
+                return;
+            }
+        }
+        let mut v = [0u64; 5];
+        if syscall(SYS_NETLOG, 0, v.as_mut_ptr() as u64, 0, 0, 0, 0) != 0 {
+            self.output_history.push_str("netlog: not supported by this kernel\n");
+            return;
+        }
+        let ip = (v[1] as u32).to_be_bytes();
+        if v[0] == 0 {
+            self.output_history.push_str("netlog: off   (netlog <pc-ip> to stream the log to a PC)\n");
+        } else {
+            let to = if ip == [255; 4] { "LAN broadcast".to_string() } else { format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]) };
+            self.output_history.push_str(&format!(
+                "netlog: streaming to {to}:{}   {} datagrams sent, {} bytes dropped\n",
+                v[2], v[3], v[4]
+            ));
+        }
+    }
+
     /// `time sync [url]` — set the clock from a web server's `Date:` header.
     ///
     /// # Why not NTP
@@ -3964,6 +4000,8 @@ impl NyxApp for TerminalApp {
                 self.do_tz(arg);
             } else if let Some(arg) = cmd.strip_prefix("date offset ") {
                 self.do_date_offset(arg);
+            } else if cmd == "netlog" || cmd.starts_with("netlog ") {
+                self.do_netlog(cmd.strip_prefix("netlog").unwrap_or("").trim());
             } else if cmd == "time sync" {
                 self.do_time_sync("");
             } else if let Some(arg) = cmd.strip_prefix("time sync ") {
@@ -4809,6 +4847,23 @@ impl NyxApp for TerminalApp {
 }
 
 fn main() {
+    // ★ Headless `time-sync` mode: WifiAgent execs this binary with that launch argument right after
+    // it joins a network, so HTTPS works without anyone typing `time sync` (the Dell's RTC loses its
+    // setting at every power cycle). Same code as the command, report to the log, no window.
+    let mut arg = [0u8; 32];
+    let n = sys_launch_arg(&mut arg).min(arg.len());
+    if &arg[..n] == b"time-sync" {
+        let mut t = TerminalApp::new();
+        t.output_history.clear();
+        t.do_time_sync("");
+        for line in &t.output_history.lines {
+            if !line.is_empty() {
+                println!("[TIMESYNC] {line}");
+            }
+        }
+        std::process::exit(0);
+    }
+
     // Headless breadcrumb in the serial log so the boot test is legible even before the window paints.
     println!("nyx-terminal: D3 std port — shell over nyx-gui on target_os=nyx");
 

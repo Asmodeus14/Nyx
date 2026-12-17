@@ -73,6 +73,7 @@ fn run_op(op: WifiOp, ssid: &str, psk: &str) -> ! {
                         wifi_save_network(ssid, psk);
                     }
                     sys_print("[WIFIAGENT] Connected.\n");
+                    sync_clock_then_exit();
                 }
                 WIFI_AUTH_FAILED => sys_print("[WIFIAGENT] The password was rejected.\n"),
                 WIFI_NO_LEASE => sys_print("[WIFIAGENT] Joined, but no address was offered.\n"),
@@ -93,6 +94,18 @@ fn run_op(op: WifiOp, ssid: &str, psk: &str) -> ! {
             sys_wifi_set_radio(on);
         }
     }
+    sys_exit(0);
+}
+
+/// Connected: set the clock before anything needs it. The Dell's RTC loses its setting at every
+/// power cycle, and a wrong clock fails every https:// certificate as "not valid yet". So instead
+/// of exiting, become the Terminal in its headless `time-sync` mode (same code as `time sync`: an
+/// HTTP Date header, bounded by the build date). This process was about to exit anyway; exec costs
+/// nothing and needs no fork. Only if the exec fails do we fall back to exiting.
+fn sync_clock_then_exit() -> ! {
+    sys_print("[WIFIAGENT] Connected - setting the clock (time-sync).\n");
+    sys_execve_arg("/mnt/nvme/apps/Terminal.nyx/run.bin\0", "time-sync");
+    sys_print("[WIFIAGENT] Could not start time-sync.\n");
     sys_exit(0);
 }
 
@@ -135,7 +148,7 @@ fn boot_reconnect() -> ! {
 
     sys_print("[WIFIAGENT] Reconnecting to the remembered network...\n");
     match sys_wifi_connect(ssid, psk) {
-        WIFI_CONNECTED => sys_print("[WIFIAGENT] Connected.\n"),
+        WIFI_CONNECTED => sync_clock_then_exit(),
         WIFI_AUTH_FAILED => sys_print("[WIFIAGENT] Saved password was rejected.\n"),
         WIFI_NO_LEASE => sys_print("[WIFIAGENT] Joined, but no IP address was offered.\n"),
         _ => sys_print("[WIFIAGENT] Could not reconnect.\n"),

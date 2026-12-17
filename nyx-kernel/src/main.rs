@@ -47,6 +47,7 @@ pub mod vfs;
 pub mod tmpfs;
 pub mod inotify;
 pub mod filelock;
+pub mod netlog;
 pub mod process;
 pub mod gui;
 pub mod mouse;
@@ -387,6 +388,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
                     crate::installer::extract_tar_to_ext4(tar);
                 }
                 crate::boot_screen::milestone(crate::boot_screen::Milestone::Applications);
+                // netlog: stream the log to a PC on the LAN if /mnt/nvme/etc/netlog says where.
+                crate::netlog::load_config();
                 
             } else {
                 panic!("FATAL: NVMe Drive Found but no ext4 partition detected.");
@@ -546,6 +549,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     crate::acpi::boot_checkpoint("pre-syscalls");
     interrupts::init_syscalls();
+    // Before any process can read the time: a clock earlier than this build is not believed.
+    interrupts::apply_clock_floor();
     unsafe { percpu.user_rsp = stack_top; } 
     unsafe {
         // SMAP stays OFF until M2: many syscall arms still touch user memory directly, with no
