@@ -49,6 +49,10 @@ static PENDING: AtomicU64 = AtomicU64::new(0); // targets that have not acked ye
 /// Counters, for the boot log and `sched`-style diagnostics.
 pub static SENT: AtomicU64 = AtomicU64::new(0);
 pub static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Requests a core acked from its own wait for LOCK rather than from the NMI handler.
+pub static SPIN_ACKS: AtomicU64 = AtomicU64::new(0);
+/// Shootdown NMIs that arrived after their request had already been acked from the lock spin.
+pub static LATE_NMIS: AtomicU64 = AtomicU64::new(0);
 
 fn apic_bit() -> u64 {
     let id = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
@@ -92,12 +96,32 @@ pub fn service() -> bool {
 /// the wait timed out. In that case the caller must not free the frames it unmapped.
 pub fn shootdown(cr3: u64, start: u64, pages: u64) -> bool {
     if !TLB_SHOOTDOWN || pages == 0 { return true; }
-    let targets = ONLINE.load(Ordering::SeqCst) & !apic_bit();
+    // ★ The whole request runs with interrupts MASKED. `shootdown` is reachable from code running
+    // with IF=1 as well as from syscalls (IF=0). With IF=1 the holder of LOCK could be preempted —
+    // and an IF=0 spinner on the same core then waits forever for a holder that can only resume
+    // there — or MIGRATED between computing "every core but me" and sending the NMI, after which
+    // it waits for an ack from the core it now runs on, which the all-but-self NMI never reaches.
+    x86_64::instructions::interrupts::without_interrupts(|| shootdown_masked(cr3, start, pages))
+}
+
+fn shootdown_masked(cr3: u64, start: u64, pages: u64) -> bool {
+    let me = apic_bit();
+    let targets = ONLINE.load(Ordering::SeqCst) & !me;
     if targets == 0 { return true; }
 
-    // One request at a time. While we wait here, OUR NMI handler still services requests aimed at
-    // us, so the core holding the lock always gets its ack from us: no deadlock.
+    // One request at a time. ★ While we wait, we ALSO service a request aimed at us, directly.
+    // The NMI handler normally does that, but this spin is exactly where a lost or blocked NMI
+    // deadlocked the machine (2026-12-17, Ladybird start-up under QEMU: one core held LOCK waiting
+    // for our ack while we spun here at IF=0 waiting for LOCK; sampled RIPs never moved).
+    // `service` is idempotent and lock-free, so running it from both places is safe.
     while LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if service() {
+            // Normally the NMI gets there first. Counted, and reported once, so a run can tell
+            // whether NMIs really go missing or this path is only ever a backstop.
+            if SPIN_ACKS.fetch_add(1, Ordering::Relaxed) == 0 {
+                crate::serial::bc("\n[TLB] acked a shootdown from the lock spin (its NMI had not)\n");
+            }
+        }
         core::hint::spin_loop();
     }
     REQ_CR3.store(cr3, Ordering::Relaxed);

@@ -1328,6 +1328,14 @@ extern "x86-interrupt" fn nmi_handler(_frame: InterruptStackFrame) {
     // M2-T2: a cross-core TLB shootdown also arrives as an NMI, so that it lands even on a core
     // running with interrupts off. Service it silently: it is the common case.
     if crate::tlb::service() { return; }
+    // A shootdown NMI that arrives after its request was already acked — from the target's own
+    // wait for tlb::LOCK, which services requests directly — finds nothing pending. Expected, so
+    // counted rather than printed (it interleaved with other serial output, 2026-12-17). Only an
+    // NMI that cannot be a late shootdown (none has ever been acked that way) is reported.
+    if crate::tlb::SPIN_ACKS.load(core::sync::atomic::Ordering::Relaxed) > 0 {
+        crate::tlb::LATE_NMIS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     crate::serial::bc("\n!NMI (no panic in progress; ignored) apic=");
     crate::serial::bc_hex(apic);
     crate::serial::bc("\n");
