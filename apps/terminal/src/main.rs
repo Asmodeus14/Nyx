@@ -978,6 +978,14 @@ impl TerminalApp {
         let us = |cycles: u64| cycles / mhz;
 
         let mut out = String::new();
+        // Cross-core TLB shootdowns first: a missed ack used to freeze the whole machine (pointer
+        // included) for minutes, and this is the only place a timeout is visible without serial.
+        if let Some(t) = sys_sched_tlb() {
+            out.push_str(&format!(
+                "TLB shootdowns\n  sent {}   timeouts {}   acked-from-spin {}   late NMIs {}   longest wait {} us\n  online cores {:#b}   stuck at last timeout {:#b}   ever stuck {:#b}\n",
+                t[0], t[1], t[2], t[3], t[7], t[6], t[4], t[5]
+            ));
+        }
         out.push_str("Clock\n");
         if g.tick_period_us == 0 {
             out.push_str(

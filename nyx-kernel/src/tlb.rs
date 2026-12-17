@@ -36,8 +36,14 @@ pub const TLB_SHOOTDOWN: bool = true;
 pub const FULL: u64 = u64::MAX;
 /// Above this many pages a target reloads CR3 instead of `invlpg`-ing each page.
 const INVLPG_MAX: u64 = 32;
-/// Spin bound while waiting for acks. TCG is slow, and an NMI must interrupt a running vCPU.
-const ACK_SPIN_LIMIT: u64 = 2_000_000_000;
+/// How long to wait for acks, in TIME (TSC), not spins.
+///
+/// ★ This was `ACK_SPIN_LIMIT = 2_000_000_000` iterations of `pause`. Under TCG that is seconds;
+/// on the Dell, where `pause` costs ~140 cycles, it is one to two MINUTES — and since the
+/// shootdown runs with interrupts masked (see `shootdown`), a request whose ack never came froze
+/// the whole machine, pointer included (2026-12-17: HTTPS in Ladybird, and `deps2` "hung"). A
+/// missed ack now costs at most this long, then the request is cancelled and the frames kept.
+const ACK_WAIT_MS: u64 = 200;
 
 static ONLINE: AtomicU64 = AtomicU64::new(0); // bit per APIC ID, set by each core at bring-up
 static LOCK: AtomicBool = AtomicBool::new(false);
@@ -53,6 +59,23 @@ pub static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 pub static SPIN_ACKS: AtomicU64 = AtomicU64::new(0);
 /// Shootdown NMIs that arrived after their request had already been acked from the lock spin.
 pub static LATE_NMIS: AtomicU64 = AtomicU64::new(0);
+/// The targets (APIC-ID bits) that had not acked when the LAST timeout fired, and which cores have
+/// ever missed one. On a machine with no serial console these are how a timeout gets attributed.
+pub static LAST_STUCK: AtomicU64 = AtomicU64::new(0);
+pub static EVER_STUCK: AtomicU64 = AtomicU64::new(0);
+/// The longest ack wait seen, in microseconds.
+pub static MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// `[sent, timeouts, spin_acks, late_nmis, last_stuck, ever_stuck, online, max_wait_us]` for the
+/// `sched` command (syscall 575 op 6).
+pub fn stats() -> [u64; 8] {
+    let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    [r(&SENT), r(&TIMEOUTS), r(&SPIN_ACKS), r(&LATE_NMIS), r(&LAST_STUCK), r(&EVER_STUCK), r(&ONLINE), r(&MAX_WAIT_US)]
+}
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
 
 fn apic_bit() -> u64 {
     let id = unsafe { core::arch::x86_64::__cpuid(1).ebx >> 24 } as u64;
@@ -131,18 +154,25 @@ fn shootdown_masked(cr3: u64, start: u64, pages: u64) -> bool {
     SENT.fetch_add(1, Ordering::Relaxed);
     crate::apic::send_nmi_all_others();
 
-    let mut spins = 0u64;
+    let mhz = crate::time::TSC_MHZ.load(Ordering::Relaxed).max(1);
+    let t0 = tsc();
+    let budget = mhz * 1000 * ACK_WAIT_MS;
     let ok = loop {
         if PENDING.load(Ordering::Acquire) & targets == 0 { break true; }
-        if spins >= ACK_SPIN_LIMIT { break false; }
+        if tsc().wrapping_sub(t0) >= budget { break false; }
         core::hint::spin_loop();
-        spins += 1;
     };
+    let waited_us = tsc().wrapping_sub(t0) / mhz;
+    MAX_WAIT_US.fetch_max(waited_us, Ordering::Relaxed);
     if !ok {
         // Cancel. A late NMI finds no pending bit and returns. The caller leaks the frames.
-        PENDING.store(0, Ordering::Release);
+        let stuck = PENDING.swap(0, Ordering::AcqRel) & targets;
+        LAST_STUCK.store(stuck, Ordering::Relaxed);
+        EVER_STUCK.fetch_or(stuck, Ordering::Relaxed);
         TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-        crate::serial::bc("\n[TLB] shootdown ack TIMEOUT; frames kept, not freed\n");
+        crate::serial::bc("\n[TLB] shootdown ack TIMEOUT; frames kept, not freed; stuck=");
+        crate::serial::bc_hex(stuck);
+        crate::serial::bc("\n");
     }
     LOCK.store(false, Ordering::Release);
     ok

@@ -6695,6 +6695,19 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     unsafe { core::ptr::copy_nonoverlapping(&h as *const _ as *const u8, out, n) };
                     frame.rax = n as u64;
                 }
+                6 => {
+                    // TLB shootdown counters for `sched` (tlb::stats): [sent, timeouts, spin_acks,
+                    // late_nmis, last_stuck, ever_stuck, online, max_wait_us].
+                    let s = crate::tlb::stats();
+                    let n = core::mem::size_of::<[u64; 8]>();
+                    if out_len < n || !is_valid_user_ptr(out, n)
+                        || !unsafe { crate::memory::user_addr_mapped(arg3) } {
+                        frame.rax = u64::MAX;
+                        return;
+                    }
+                    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr() as *const u8, out, n) };
+                    frame.rax = n as u64;
+                }
                 4 => {
                     // How the boot-time keyboard repeat-rate handshake went (mouse::TYPEMATIC).
                     frame.rax = crate::mouse::TYPEMATIC.load(core::sync::atomic::Ordering::Relaxed) as u64;

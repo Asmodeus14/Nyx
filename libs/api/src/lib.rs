@@ -2276,6 +2276,14 @@ pub fn sys_sched_build_stamp(out: &mut [u8]) -> usize {
     if rc == u64::MAX { 0 } else { rc as usize }
 }
 
+/// Cross-core TLB shootdown counters (kernel `tlb::stats`): `[sent, timeouts, spin_acks, late_nmis,
+/// last_stuck, ever_stuck, online, max_wait_us]`. The masks are APIC-ID bits.
+pub fn sys_sched_tlb() -> Option<[u64; 8]> {
+    let mut s = [0u64; 8];
+    let rc = syscall(SYS_SCHED_STATS, 6, 0, s.as_mut_ptr() as u64, core::mem::size_of_val(&s) as u64, 0, 0);
+    if rc == u64::MAX { None } else { Some(s) }
+}
+
 /// GPU render-engine health. Mirrors `render::GpuHealth` in the kernel.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
