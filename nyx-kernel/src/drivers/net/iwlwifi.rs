@@ -533,6 +533,11 @@ pub struct IntelWifiDriver {
     /// Times transmit() held a packet back because the queue was full / times the stall reset fired.
     tx_backpressure: u32,
     tx_stall_resets: u32,
+    /// Runtime firmware asserts seen by `health_check` (SW_ERR/HW_ERR in CSR_INT after boot). A
+    /// dead firmware closes no RX and acks no TX: the link looks "up" but nothing comes back.
+    fw_asserts: u32,
+    /// Last raw CSR_INT read by `health_check`, for the `wifi` diagnostic.
+    fw_last_csr_int: u32,
 
     // --- Phase 6c: WPA2 4-way handshake state ---
     eapol_anonce: [u8; 32],           // AP's nonce (from EAPOL msg 1/4)
@@ -732,6 +737,8 @@ impl IntelWifiDriver {
             tx_progress_tsc: 0,
             tx_backpressure: 0,
             tx_stall_resets: 0,
+            fw_asserts: 0,
+            fw_last_csr_int: 0,
             eapol_anonce: [0; 32],
             eapol_replay: [0; 8],
             eapol_kck: [0; 16],
@@ -3985,6 +3992,8 @@ impl smoltcp::phy::Device for IntelWifiDriver {
             }
             self.tx_inflight = 0;
             self.tx_stall_resets = self.tx_stall_resets.saturating_add(1);
+            // Lost completions are what a dead firmware looks like from here — check for one.
+            unsafe { self.health_check(); }
         }
         Some(WifiTxToken(self))
     }
@@ -4068,6 +4077,31 @@ impl IntelWifiDriver {
     /// TX flow control: `(in flight now, times held back, stall resets)`.
     pub fn tx_flow(&self) -> (u32, u32, u32) {
         (self.tx_inflight, self.tx_backpressure, self.tx_stall_resets)
+    }
+
+    /// Has the firmware asserted since boot? Consumes SW_ERR/HW_ERR from CSR_INT (they are sticky
+    /// and nothing else acks them at runtime), counts it, and decodes the error tables the first
+    /// two times so the cause reaches the log (netlog). Returns `(asserts, last CSR_INT)`.
+    pub unsafe fn health_check(&mut self) -> (u32, u32) {
+        let v = self.read32(CSR_INT);
+        if v == 0xFFFF_FFFF {
+            // The device fell off the bus (or is powered down): every MMIO read returns all-ones.
+            self.fw_last_csr_int = v;
+            return (self.fw_asserts, v);
+        }
+        self.fw_last_csr_int = v;
+        let bits = v & (INT_BIT_SW_ERR | INT_BIT_HW_ERR);
+        if bits != 0 {
+            self.write32(CSR_INT, bits); // W1C just these causes
+            self.fw_asserts = self.fw_asserts.saturating_add(1);
+            if self.fw_asserts <= 2 {
+                crate::serial_println!(
+                    "[WIFI] *** FIRMWARE ASSERTED at runtime (CSR_INT={:#010x}, {}) — RX/TX will stop. Decoding:",
+                    v, if bits & INT_BIT_HW_ERR != 0 { "HW_ERR" } else { "SW_ERR" });
+                self.report_fw_error();
+            }
+        }
+        (self.fw_asserts, self.fw_last_csr_int)
     }
 
     /// Throughput counters: `(tx_frames, tx_bytes, tx_nospace, rx_bytes)`.

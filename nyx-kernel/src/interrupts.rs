@@ -8167,7 +8167,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     frame.rax = 0;
                 }
                 3 => {
-                    // Wi-Fi poll health into [u64; 8] (drivers::net::wifi_diag).
+                    // Wi-Fi poll health into [u64; 10] (drivers::net::wifi_diag).
                     let v = crate::drivers::net::wifi_diag();
                     frame.rax = if crate::uaccess::write_user(arg2, &v) { 0 } else { EFAULT as u64 };
                 }

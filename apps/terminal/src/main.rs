@@ -945,14 +945,23 @@ impl TerminalApp {
                         // apart: `polls` frozen = the poll stopped (a lock held forever, which one is
                         // the `busy` column climbing); `polls` climbing with netlog `sent` climbing
                         // and nothing arriving = frames are not leaving the card.
-                        let mut d = [0u64; 8];
+                        let mut d = [0u64; 10];
                         let mut n = [0u64; 5];
                         syscall(580, 3, d.as_mut_ptr() as u64, 0, 0, 0, 0);
                         syscall(580, 0, n.as_mut_ptr() as u64, 0, 0, 0, 0);
                         let q = |v: u64| if v == u64::MAX { "locked".to_string() } else { v.to_string() };
+                        let fw = if d[8] == u64::MAX {
+                            "fw: locked".to_string()
+                        } else if d[9] == 0xFFFF_FFFF {
+                            "fw: DEVICE GONE (CSR reads all-ones)".to_string()
+                        } else if d[8] > 0 {
+                            format!("fw: *** CRASHED {} time(s) *** (CSR_INT={:#x}) — reboot to recover Wi-Fi", d[8], d[9])
+                        } else {
+                            format!("fw: ok (CSR_INT={:#x})", d[9])
+                        };
                         format!(
-                            "poll: ok={} busy driver/iface/sockets/dns={}/{}/{}/{}   txq: inflight={} held={} resets={}   netlog sent={}\n",
-                            d[0], d[1], d[2], d[3], d[4], q(d[5]), q(d[6]), q(d[7]), n[3]
+                            "poll: ok={} busy driver/iface/sockets/dns={}/{}/{}/{}   txq: inflight={} held={} resets={}   netlog sent={}\n{}\n",
+                            d[0], d[1], d[2], d[3], d[4], q(d[5]), q(d[6]), q(d[7]), n[3], fw
                         )
                     }
                 }

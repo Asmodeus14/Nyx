@@ -92,14 +92,16 @@ static WIFI_POLL_BUSY: [core::sync::atomic::AtomicU64; 4] = [
 ];
 
 /// `[polls_ok, busy_driver, busy_iface, busy_sockets, busy_dns, tx_inflight, tx_held_back,
-/// tx_stall_resets]`. The last three read u64::MAX when the driver lock is held right now.
-pub fn wifi_diag() -> [u64; 8] {
-    let (inflight, held, resets) = match WIFI_DRIVER.try_lock() {
-        Some(g) => g.as_ref().map(|w| {
+/// tx_stall_resets, fw_asserts, csr_int]`. The last five read u64::MAX when the driver lock is
+/// held right now.
+pub fn wifi_diag() -> [u64; 10] {
+    let (inflight, held, resets, asserts, csr) = match WIFI_DRIVER.try_lock() {
+        Some(mut g) => g.as_mut().map(|w| {
             let (a, b, c) = w.tx_flow();
-            (a as u64, b as u64, c as u64)
-        }).unwrap_or((0, 0, 0)),
-        None => (u64::MAX, u64::MAX, u64::MAX),
+            let (fa, ci) = unsafe { w.health_check() };
+            (a as u64, b as u64, c as u64, fa as u64, ci as u64)
+        }).unwrap_or((0, 0, 0, 0, 0)),
+        None => (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
     };
     [
         WIFI_POLLS_OK.load(Ordering::Relaxed),
@@ -110,6 +112,8 @@ pub fn wifi_diag() -> [u64; 8] {
         inflight,
         held,
         resets,
+        asserts,
+        csr,
     ]
 }
 
