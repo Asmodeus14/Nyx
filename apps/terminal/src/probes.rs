@@ -25,7 +25,7 @@ pub const DIR: &str = "/mnt/nvme/apps/HelloC.nyx/";
 /// broken basic primitive is reported before the probes built on top of it.
 pub const ALL: &[&str] = &[
     "smoke", "sysprobe", "lazyprobe", "threadgrp", "fdshare", "fdpass", "shmprobe", "ladyprep", "execprobe",
-    "eventloop", "udpprobe", "listenprobe", "loopprobe", "fsprobe", "nyxtc", "rustffi", "deps1", "deps2", "deps3",
+    "eventloop", "udpprobe", "listenprobe", "loopprobe", "fsprobe", "sqlprobe", "nyxtc", "rustffi", "deps1", "deps2", "deps3",
     // Ladybird's OWN tests (Tests/AK, Tests/LibCore), cross-built for Nyx by ports/ladybird.
     "TestString", "TestHashMap", "TestFormat", "TestJSON", "TestLibCoreEventLoop", "TestLibCoreDeferredInvoke",
     "TestLibCorePromise", "TestLibCoreAnonymousBuffer", "TestLibCoreSharedSingleProducerCircularQueue",

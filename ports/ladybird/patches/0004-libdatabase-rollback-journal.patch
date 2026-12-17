@@ -1,0 +1,30 @@
+From 56fe56c013b9d27769b175ef5a2c8ae68904b705 Mon Sep 17 00:00:00 2001
+From: nyx <nyx@localhost>
+Date: Thu, 17 Dec 2026 03:35:19 +0000
+Subject: [PATCH] Nyx: LibDatabase defaults to the rollback journal (no
+ MAP_SHARED file mappings)
+
+---
+ Libraries/LibDatabase/Database.h | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/Libraries/LibDatabase/Database.h b/Libraries/LibDatabase/Database.h
+index f5bf2b73..504124bf 100644
+--- a/Libraries/LibDatabase/Database.h
++++ b/Libraries/LibDatabase/Database.h
+@@ -93,7 +93,11 @@ public:
+     };
+ 
+     struct Options {
+-        JournalMode journal_mode { JournalMode::WriteAheadLog };
++        // Nyx: rollback journal, not WAL. WAL keeps its index in a `-shm` file that every connection
++        // maps MAP_SHARED + PROT_WRITE, and Nyx has no page cache to write such a mapping back
++        // through (the kernel refuses it: EACCES, SQLITE_IOERR_SHMMAP). DELETE mode coordinates
++        // processes with fcntl record locks alone, which Nyx implements.
++        JournalMode journal_mode { JournalMode::Delete };
+         Synchronous synchronous { Synchronous::Normal };
+         ForeignKeys foreign_keys { ForeignKeys::No };
+     };
+-- 
+2.43.0
+

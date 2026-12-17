@@ -57,6 +57,8 @@ tests/helloc/sysprobe
 tests/helloc/tcplisten
 tests/helloc/threadgrp
 tests/helloc/udpprobe
+tests/helloc/fsprobe
+tests/helloc/sqlprobe
 
 # Python bytecode
 __pycache__/

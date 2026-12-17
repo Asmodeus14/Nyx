@@ -22,10 +22,13 @@ int main(void)
     if (chdir(ROOT) != 0) { perror("lbbrowse: chdir"); return 1; }
     printf("lbbrowse: opening %s\n", url);
     fflush(stdout);
-    // --disable-sql-database: SQLite fails with "disk I/O error" on Nyx so far (tracked separately).
-    char *argv[] = { ROOT "/bin/Ladybird", "--force-cpu-painting", "--disable-sandbox", "--disable-sql-database", url, NULL };
+    // The SQL database (cookies, history, sessions) is ON. It used to need --disable-sql-database:
+    // fcntl record locks were EINVAL, which SQLite reports as "disk I/O error". XDG_DATA_HOME puts
+    // it on the ext4 disk, so history survives a reboot (HOME is tmpfs).
+    char *argv[] = { ROOT "/bin/Ladybird", "--force-cpu-painting", "--disable-sandbox", url, NULL };
     char *envp[] = {
         "HOME=/tmp", "TMPDIR=/tmp", "XDG_RUNTIME_DIR=/tmp",
+        "XDG_DATA_HOME=" ROOT "/data",
         "ICU_DATA=/mnt/nvme/share/icu",
         "FONTCONFIG_FILE=" ROOT "/etc/fonts/fonts.conf",
         "PATH=" ROOT "/bin:" ROOT "/libexec",
