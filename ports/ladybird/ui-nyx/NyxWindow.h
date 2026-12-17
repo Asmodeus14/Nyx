@@ -13,12 +13,20 @@
  *
  * Drawing happens on the main thread straight into the shared pixels; it then marks the window
  * dirty, and the window thread sends the flush (within one 16 ms wait at most).
+ *
+ * Resize (stage 2) follows the window server's SHM handshake (libs/gui/src/app.rs): the main thread
+ * allocates a buffer of the new size and switches to it; the window thread announces it with
+ * MSG_WINDOW_UPDATE_SHM instead of the next flush, and destroys the old buffer only when the server
+ * answers MSG_SHM_RELEASED (it may still be reading it until then). MSG_SHM_RELEASED is handled on
+ * the window thread and never forwarded.
  */
 
 #pragma once
 
 #include <atomic>
+#include <mutex>
 #include <pthread.h>
+#include <vector>
 #include <stdint.h>
 
 namespace Nyx {
@@ -82,10 +90,17 @@ public:
     // Ask the window thread to flush the shared pixels to the screen.
     void mark_dirty() { m_dirty.store(true, std::memory_order_release); }
 
+    // Main thread: switch to a fresh buffer of `width` x `height` (as the server sent it in
+    // MSG_WINDOW_RESIZED). The old picture is kept top-left, the rest is white, until the next frame.
+    // False (and nothing changed) if the buffer could not be allocated.
+    bool resize(uint32_t width, uint32_t height);
+
 private:
     Window() = default;
     static void* thread_main(void*);
     void run();
+    void flush_or_swap();
+    void retire(uint64_t shm_id);
 
     WindowHeader* m_header { nullptr };
     uint32_t* m_pixels { nullptr };
@@ -97,6 +112,15 @@ private:
     uint32_t m_req_height { 0 };
     char m_title[64] {};
     pthread_t m_thread {};
+
+    // Shared between the main thread (resize) and the window thread (announce, retire).
+    struct Buffer {
+        uint64_t id;
+        void* base;
+    };
+    std::mutex m_swap_lock;
+    uint64_t m_pending_swap { 0 };   // new buffer not yet announced to the server (0 = none)
+    std::vector<Buffer> m_retiring;  // announced away from; destroyed on MSG_SHM_RELEASED
 };
 
 }

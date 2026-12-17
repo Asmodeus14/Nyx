@@ -20,6 +20,8 @@ static uint64_t sys_create_shm(uint64_t size) { return (uint64_t)syscall(530, si
 static uint64_t sys_map_shm(uint64_t id) { return (uint64_t)syscall(531, id, 0, 0, 0, 0, 0); }
 static bool sys_ipc_send(uint64_t pid, uint64_t type, uint64_t d1, uint64_t d2) { return syscall(532, pid, type, d1, d2, 0, 0) == 1; }
 static bool sys_ipc_recv_timeout(IpcMessage* m, uint64_t ms) { return syscall(533, m, 2, ms, 0, 0, 0) == 1; }
+// R1: unmap our mapping at `base` and free the frames. Only once the server no longer maps it.
+static bool sys_destroy_shm(uint64_t id, void* base) { return syscall(539, id, (uint64_t)base, 0, 0, 0, 0) == 1; }
 
 Window* Window::create(uint32_t width, uint32_t height, char const* title)
 {
@@ -41,6 +43,80 @@ Window* Window::create(uint32_t width, uint32_t height, char const* title)
     if (w->m_state.load() < 0)
         return nullptr; // the thread has exited; the object is deliberately leaked (tiny, once)
     return w;
+}
+
+bool Window::resize(uint32_t width, uint32_t height)
+{
+    width &= ~15u;
+    if (width == 0 || height == 0 || (width == m_header->width && height == m_header->height))
+        return false;
+    uint64_t size = sizeof(WindowHeader) + uint64_t(width) * height * 4;
+    uint64_t id = sys_create_shm(size);
+    if (id == 0)
+        return false;
+    auto* base = reinterpret_cast<uint8_t*>(sys_map_shm(id));
+    auto* header = reinterpret_cast<WindowHeader*>(base);
+    auto* pixels = reinterpret_cast<uint32_t*>(base + sizeof(WindowHeader));
+
+    // Same title/icon/context/flags as before; only the size changes.
+    memcpy(header, m_header, sizeof(WindowHeader));
+    header->width = width;
+    header->height = height;
+    uint32_t const old_w = m_header->width, old_h = m_header->height;
+    for (uint32_t y = 0; y < height; ++y) {
+        uint32_t* row = pixels + size_t(y) * width;
+        uint32_t keep = y < old_h ? (width < old_w ? width : old_w) : 0;
+        if (keep)
+            memcpy(row, m_pixels + size_t(y) * old_w, size_t(keep) * 4);
+        for (uint32_t x = keep; x < width; ++x)
+            row[x] = 0xFFFFFFFF;
+    }
+
+    Buffer old { m_shm_id, m_header };
+    {
+        std::lock_guard guard(m_swap_lock);
+        m_header = header;
+        m_pixels = pixels;
+        m_shm_id = id;
+        if (m_pending_swap) {
+            // Two resizes before the window thread got to announce the first: the server never saw
+            // that buffer, so it is ours alone and can go now.
+            sys_destroy_shm(old.id, old.base);
+        } else {
+            m_retiring.push_back(old);
+        }
+        m_pending_swap = id;
+    }
+    mark_dirty();
+    return true;
+}
+
+// Window thread: publish the main thread's latest drawing.
+void Window::flush_or_swap()
+{
+    uint64_t swap;
+    {
+        std::lock_guard guard(m_swap_lock);
+        swap = m_pending_swap;
+        m_pending_swap = 0;
+    }
+    if (swap)
+        sys_ipc_send(COMPOSITOR_PID, MSG_WINDOW_UPDATE_SHM, swap, 0);
+    else
+        sys_ipc_send(COMPOSITOR_PID, MSG_FLUSH_WINDOW, 0, 0);
+}
+
+// Window thread: the server has unmapped `shm_id`; it is single-owner again.
+void Window::retire(uint64_t shm_id)
+{
+    std::lock_guard guard(m_swap_lock);
+    for (size_t i = 0; i < m_retiring.size(); ++i) {
+        if (m_retiring[i].id == shm_id) {
+            sys_destroy_shm(m_retiring[i].id, m_retiring[i].base);
+            m_retiring.erase(m_retiring.begin() + i);
+            return;
+        }
+    }
 }
 
 void* Window::thread_main(void* self)
@@ -86,6 +162,10 @@ void Window::run()
     // a flush go out within a frame even when no event arrives.
     for (;;) {
         if (sys_ipc_recv_timeout(&msg, FRAME_BUDGET_MS)) {
+            if (msg.msg_type == MSG_SHM_RELEASED) {
+                retire(msg.data1);
+                continue;
+            }
             // A full pipe would mean the main thread has stopped reading; dropping is better than
             // blocking the only thread that can flush.
             (void)!write(m_event_pipe[1], &msg, sizeof(msg));
@@ -93,7 +173,7 @@ void Window::run()
                 return;
         }
         if (m_dirty.exchange(false, std::memory_order_acq_rel))
-            sys_ipc_send(COMPOSITOR_PID, MSG_FLUSH_WINDOW, 0, 0);
+            flush_or_swap();
     }
 }
 

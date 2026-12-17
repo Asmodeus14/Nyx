@@ -2,7 +2,8 @@
  * Ladybird on Nyx — the front-end.
  *
  * Stage 1: open a Meridian window, load the URL given on the command line, and show every frame
- * WebContent paints. Ladybird's own WebView::HeadlessWebView already does everything a front-end
+ * WebContent paints. Stage 2: window events reach Ladybird's event loop — a resize re-lays the page
+ * out at the new size, and closing the window quits (taking the helper processes with it). Ladybird's own WebView::HeadlessWebView already does everything a front-end
  * must (dialogs, child views, window-geometry requests); NyxWebView adds only the part a headless
  * view leaves out: getting the painted frame onto a screen.
  *
@@ -21,6 +22,7 @@
 #include <LibWebView/Application.h>
 #include <LibWebView/HeadlessWebView.h>
 #include <LibWebView/Utilities.h>
+#include <fcntl.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -58,6 +60,20 @@ private:
         on_load_finish = [](auto const& url) { dbgln("ladybird: loaded {}", url); };
     }
 
+public:
+    // The window is now `width` x `height`: give the window a buffer that size and lay the page out
+    // again. The old picture stays up (clipped/padded) until WebContent paints the new one.
+    void resize(uint32_t width, uint32_t height)
+    {
+        if (!m_window.resize(width, height))
+            return;
+        dbgln("ladybird: resized to {}x{}", m_window.width(), m_window.height());
+        m_logged_size = {};
+        reset_viewport_size(Web::DevicePixelSize { m_window.width(), m_window.height() });
+    }
+
+private:
+
     // Copy WebContent's front bitmap into the window's shared pixels. Both are 32-bit B,G,R,A in
     // memory (Ladybird BGRA8888/BGRx8888, Nyx 0xAARRGGBB little-endian), so a row is one memcpy;
     // alpha is forced opaque because the window server blends by it.
@@ -77,14 +93,16 @@ private:
                 row[x] = src[x] | 0xFF000000u;
         }
         m_window.mark_dirty();
-        if (!m_first_frame_logged) {
-            m_first_frame_logged = true;
-            dbgln("ladybird: first frame presented ({}x{})", w, h);
+        // Once per size: the first frame, and the first frame after each resize (the test reads
+        // these to tell a re-layout from a stretched or clipped old frame).
+        if (m_logged_size != Gfx::IntSize { w, h }) {
+            m_logged_size = { w, h };
+            dbgln("ladybird: frame presented ({}x{})", w, h);
         }
     }
 
     Nyx::Window& m_window;
-    bool m_first_frame_logged { false };
+    Gfx::IntSize m_logged_size;
 };
 
 }
@@ -108,14 +126,29 @@ ErrorOr<int> ladybird_main(Main::Arguments arguments)
 
     auto view = Ladybird::NyxWebView::create(theme, *window);
 
-    // Window events (stage 1: only close matters).
+    // Window events. Everything queued is drained per wakeup and resizes are coalesced: a resize
+    // drag sends MSG_WINDOW_RESIZED far faster than a page can be laid out, and only the final size
+    // is worth a buffer and a layout.
+    fcntl(window->event_fd(), F_SETFL, O_NONBLOCK);
     auto notifier = Core::Notifier::construct(window->event_fd(), Core::Notifier::Type::Read);
     notifier->on_activation = [&] {
         Nyx::IpcMessage msg {};
-        if (read(window->event_fd(), &msg, sizeof(msg)) != sizeof(msg))
-            return;
-        if (msg.msg_type == Nyx::MSG_WINDOW_CLOSE)
-            Core::EventLoop::current().quit(0);
+        Optional<Gfx::IntSize> resize;
+        while (read(window->event_fd(), &msg, sizeof(msg)) == sizeof(msg)) {
+            switch (msg.msg_type) {
+            case Nyx::MSG_WINDOW_CLOSE:
+                dbgln("ladybird: window closed, quitting");
+                Core::EventLoop::current().quit(0);
+                return;
+            case Nyx::MSG_WINDOW_RESIZED:
+                resize = Gfx::IntSize { int(msg.data1), int(msg.data2) };
+                break;
+            default:
+                break; // input and theme: stage 3
+            }
+        }
+        if (resize.has_value())
+            view->resize(uint32_t(resize->width()), uint32_t(resize->height()));
     };
 
     auto const& urls = WebView::Application::browser_options().urls;
