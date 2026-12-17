@@ -184,14 +184,14 @@ pub fn composite(quads: &[WindowQuad]) -> bool {
     // "Did the composite work" is the question the fallback actually turns on, so that is what gets
     // counted.
     if ok.is_err() {
-        super::RENDER_HANGS.fetch_add(1, Ordering::Relaxed);
+        super::note_render_outcome(&super::COMPOSITE_HANGS, false);
         // On a GPU hang the scene may be wedged; drop it so the next call rebuilds, and fall back.
         ctx.scene = None;
         ctx.sig.clear();
         return false;
     }
-    // Only a WHOLE successful composite clears the strikes, so an engine that half-works cannot
-    // hold the path open indefinitely.
-    super::RENDER_HANGS.store(0, Ordering::Relaxed);
+    // Only a WHOLE successful composite clears the strikes — and only the compositor's own: text
+    // drawing succeeding must not keep resetting a compositor that fails every frame.
+    super::note_render_outcome(&super::COMPOSITE_HANGS, true);
     true
 }

@@ -293,12 +293,38 @@ pub fn retry_with_ps(mode: u32) -> bool {
     if let Some(mut s) = SCENE_HANG.try_lock() {
         s.valid = 0;
     }
+    COMPOSITE_HANGS.store(0, Relaxed);
+    TEXT_HANGS.store(0, Relaxed);
     RENDER_HANGS.store(0, Relaxed);
     true
 }
 
+/// Consecutive failures PER CONSUMER of the render engine.
+///
+/// ★ They used to share `RENDER_HANGS`, and each consumer's SUCCESS reset it — so when window
+/// compositing hung on every frame while glyph drawing kept succeeding, the count went 0, 1, 0, 1
+/// forever and never reached the latch. Measured on the Dell (netlog, 2026-12-17): "[SCENE] HUNG" +
+/// a render reset ~25 times a second, each a full fence-timeout spin with interrupts masked — the
+/// machine ran hot doing nothing. The same flapping the per-fence counter once had (see
+/// `compositor::composite`), one level up. Now a success clears only its own consumer's count, and
+/// the engine is wedged when EITHER reaches the limit (a wedged engine still stops every consumer).
+pub static COMPOSITE_HANGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static TEXT_HANGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Record one consumer's outcome and keep `RENDER_HANGS` (what `gpu` reports) as the larger count.
+pub fn note_render_outcome(counter: &core::sync::atomic::AtomicU32, ok: bool) {
+    use core::sync::atomic::Ordering::Relaxed;
+    if ok {
+        counter.store(0, Relaxed);
+    } else {
+        counter.fetch_add(1, Relaxed);
+    }
+    RENDER_HANGS.store(COMPOSITE_HANGS.load(Relaxed).max(TEXT_HANGS.load(Relaxed)), Relaxed);
+}
+
 pub fn engine_is_wedged() -> bool {
-    RENDER_HANGS.load(core::sync::atomic::Ordering::Relaxed) >= RENDER_HANG_LIMIT
+    use core::sync::atomic::Ordering::Relaxed;
+    COMPOSITE_HANGS.load(Relaxed) >= RENDER_HANG_LIMIT || TEXT_HANGS.load(Relaxed) >= RENDER_HANG_LIMIT
 }
 
 // ---------------------------------------------------------------------------

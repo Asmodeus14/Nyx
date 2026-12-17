@@ -2317,6 +2317,44 @@ fn rtc_packed_to_unix(p: u64) -> i64 {
     days * 86400 + hour * 3600 + min * 60 + sec
 }
 
+/// ★ Wall time = a base read from the RTC once, plus the monotonic uptime since — the way every OS
+/// keeps time. `CLOCK_REALTIME` used to read the CMOS RTC on EVERY call: slow port I/O, and on the
+/// Dell it occasionally came back as all-zero day/month/year, which `rtc_packed_to_unix` turns into
+/// 0. rustls then saw "verification time 0 (UNIX)" and refused every certificate minutes after a
+/// successful `time sync` (2026-12-17). The CMOS index/data ports are also written from other cores
+/// (heartbeat and breadcrumbs), unlocked — a read can pick up another register's byte.
+static WALL_BASE_SECS: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+static WALL_BASE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Anchor wall time: `unix_secs` is "now".
+fn set_wall_base(unix_secs: i64) {
+    WALL_BASE_MS.store(crate::time::UPTIME_MS.load(Ordering::Relaxed), Ordering::Relaxed);
+    WALL_BASE_SECS.store(unix_secs, Ordering::Release);
+}
+
+/// Read the RTC as Unix seconds, retrying a few times past an implausible (zero) read.
+fn read_rtc_unix() -> i64 {
+    for _ in 0..8 {
+        let t = rtc_packed_to_unix(crate::rtc::read_packed());
+        if t > 0 {
+            return t;
+        }
+    }
+    0
+}
+
+/// CLOCK_REALTIME as (seconds, nanoseconds): the base, plus uptime since, plus `time sync`'s offset.
+pub fn wall_now() -> (i64, i64) {
+    if WALL_BASE_SECS.load(Ordering::Acquire) == 0 {
+        set_wall_base(read_rtc_unix()); // first use before boot anchored it
+    }
+    let elapsed_ms = crate::time::UPTIME_MS.load(Ordering::Relaxed)
+        .saturating_sub(WALL_BASE_MS.load(Ordering::Relaxed));
+    let total_ms = (WALL_BASE_SECS.load(Ordering::Relaxed) + REALTIME_OFFSET_SECS.load(Ordering::Relaxed)) * 1000
+        + elapsed_ms as i64;
+    (total_ms.div_euclid(1000), total_ms.rem_euclid(1000) * 1_000_000)
+}
+
 /// Boot-time clock floor: never believe a hardware clock that reads earlier than this kernel's
 /// build. (systemd does the same with its build date; Android too.)
 ///
@@ -2328,7 +2366,8 @@ fn rtc_packed_to_unix(p: u64) -> i64 {
 /// trustworthy reference to correct it against before the network is up.
 pub fn apply_clock_floor() {
     let stamp: i64 = env!("NYX_BUILD_STAMP").parse().unwrap_or(0);
-    let rtc = rtc_packed_to_unix(crate::rtc::read_packed());
+    let rtc = read_rtc_unix();
+    set_wall_base(rtc); // the one boot-time RTC read wall time is kept from
     if stamp <= 0 || rtc <= 0 {
         return;
     }
@@ -3794,9 +3833,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             // CLOCK_REALTIME's source (whole seconds from the RTC plus the `time sync` correction),
             // so the two clocks agree. The timezone is obsolete; zeroed, as Linux does.
             if arg1 != 0 {
-                let sec = rtc_packed_to_unix(crate::rtc::read_packed())
-                    + REALTIME_OFFSET_SECS.load(Ordering::Relaxed);
-                let tv = [sec, 0i64];
+                let (sec, nsec) = wall_now();
+                let tv = [sec, nsec / 1000];
                 if unsafe { crate::uaccess::copy_to_user(arg1, tv.as_ptr() as *const u8, 16) }.is_err() {
                     frame.rax = EFAULT as u64; return;
                 }
@@ -5895,11 +5933,8 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             let clockid = arg1 as i32;
             let (sec, nsec) = match clockid {
                 // CLOCK_REALTIME, plus whatever correction `time sync` established (syscall 550).
-                0 => (
-                    rtc_packed_to_unix(crate::rtc::read_packed())
-                        + REALTIME_OFFSET_SECS.load(core::sync::atomic::Ordering::Relaxed),
-                    0i64,
-                ),
+                // From the anchored wall clock, not a CMOS read per call (see `wall_now`).
+                0 => wall_now(),
                 _ => { // CLOCK_MONOTONIC / BOOTTIME / everything else -> uptime
                     let ms = crate::time::UPTIME_MS.load(core::sync::atomic::Ordering::Relaxed);
                     ((ms / 1000) as i64, ((ms % 1000) * 1_000_000) as i64)
@@ -7737,6 +7772,10 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
             if secs < 978_307_200 { frame.rax = EINVAL as u64; return; }
             let (y, mo, d, h, mi, s) = unix_to_civil(secs);
             if crate::rtc::set_time(y, mo, d, h, mi, s) {
+                // Wall time follows the value written, directly — no read-back through CMOS. (Only
+                // on success: when refused, the caller falls back to an offset (550) computed
+                // against the RTC, which the existing base already matches.)
+                set_wall_base(secs);
                 REALTIME_OFFSET_SECS.store(0, Ordering::Relaxed);
                 crate::serial_println!("[TIME] RTC set to {}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
                     y, mo, d, h, mi, s);

@@ -167,15 +167,13 @@ pub fn draw_text(atlas_gva: u32, atlas_w: u32, atlas_h: u32, atlas_pitch: u32, g
         eng.draw_scene(scene, &mvps, 0x1400_0000, 0, sw, sh, pitch, 0, 0, false, true, false, false)
     };
     if ok.is_err() {
-        // Counted into the SHARED strike total: one wedged engine, one counter. Were this path to
-        // keep its own, each consumer would separately have to rediscover that the engine is dead.
-        super::RENDER_HANGS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        // Its OWN count (see `COMPOSITE_HANGS`): either consumer reaching the limit wedges the
+        // engine for both, but neither one's success may reset the other's failures.
+        super::note_render_outcome(&super::TEXT_HANGS, false);
         ctx.scene = None;
         ctx.atlas_gva = 0;
         return false;
     }
-    // Only a whole successful draw clears the strikes — see the note in `compositor::composite`
-    // about counting at the granularity of the decision, not of the individual fence wait.
-    super::RENDER_HANGS.store(0, core::sync::atomic::Ordering::Relaxed);
+    super::note_render_outcome(&super::TEXT_HANGS, true);
     true
 }
