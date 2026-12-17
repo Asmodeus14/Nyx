@@ -417,6 +417,10 @@ impl Scrollback {
         if s.is_empty() {
             return;
         }
+        // ★ Mirror to stdout, i.e. the serial log — which `netlog` streams to a PC. Without this
+        // the Terminal's command output (probes, get, sched, ...) existed only in its window, and
+        // a session on the Dell (no serial port) could only be read off photographs.
+        print!("{s}");
         for (i, part) in s.split('\n').enumerate() {
             if i > 0 {
                 self.lines.push(String::new());
@@ -431,6 +435,7 @@ impl Scrollback {
     }
 
     fn push(&mut self, c: char) {
+        print!("{c}"); // mirrored to the serial log, as in push_str
         if c == '\n' {
             self.lines.push(String::new());
             self.trim();
@@ -4853,14 +4858,12 @@ fn main() {
     let mut arg = [0u8; 32];
     let n = sys_launch_arg(&mut arg).min(arg.len());
     if &arg[..n] == b"time-sync" {
+        // The scrollback mirrors itself to stdout (the serial log, and netlog), so the report needs
+        // no printing of its own; the markers make it easy to find.
+        println!("[TIMESYNC] begin");
         let mut t = TerminalApp::new();
-        t.output_history.clear();
         t.do_time_sync("");
-        for line in &t.output_history.lines {
-            if !line.is_empty() {
-                println!("[TIMESYNC] {line}");
-            }
-        }
+        println!("\n[TIMESYNC] end");
         std::process::exit(0);
     }
 

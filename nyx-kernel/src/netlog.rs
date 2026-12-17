@@ -65,6 +65,20 @@ impl core::fmt::Write for Writer {
     }
 }
 
+/// Formats into a fixed buffer (truncating), for the heartbeat: no allocation on the poll path.
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+impl core::fmt::Write for SliceWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
 /// Take up to `out.len()` unsent bytes. None if the ring is busy or empty.
 fn take(out: &mut [u8]) -> Option<usize> {
     if BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
@@ -183,6 +197,24 @@ pub fn drain(slot: &mut Slot, generation: u64, sockets: &mut smoltcp::iface::Soc
         smoltcp::wire::IpAddress::v4(ip[0], ip[1], ip[2], ip[3]),
         TARGET_PORT.load(Ordering::Relaxed),
     );
+    // Heartbeat every 10 s, straight into the ring (not through serial, so it cannot recurse): a
+    // quiet stream and a dead one look identical without it.
+    static LAST_BEAT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let mhz = crate::time::TSC_MHZ.load(Ordering::Relaxed).max(1);
+    let now_ms = unsafe { core::arch::x86_64::_rdtsc() } / (mhz * 1000);
+    if now_ms.saturating_sub(LAST_BEAT.load(Ordering::Relaxed)) >= 10_000 {
+        LAST_BEAT.store(now_ms, Ordering::Relaxed);
+        let mut line = [0u8; 96];
+        let mut w = SliceWriter { buf: &mut line, len: 0 };
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!(
+            "[NETLOG] heartbeat: {} datagrams sent, {} bytes dropped\n",
+            SENT_DATAGRAMS.load(Ordering::Relaxed),
+            DROPPED_BYTES.load(Ordering::Relaxed)
+        ));
+        let n = w.len;
+        push(&line[..n]);
+    }
+
     let socket = sockets.get_mut::<udp::Socket>(handle);
     let mut chunk = [0u8; CHUNK];
     for _ in 0..PER_POLL {
