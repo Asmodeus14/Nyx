@@ -75,8 +75,12 @@ int nyx_fs_mount(uint64_t partition_start_sector, uint64_t total_sectors) {
 int nyx_fs_read_file(const char* path, uint32_t offset, uint8_t* buf, uint32_t len) {
     ext4_file f;
     if (ext4_fopen(&f, path, "r") != EOK) return 0;
-    
-    ext4_fseek(&f, offset, SEEK_SET);
+
+    // ★ lwext4's ext4_fseek REFUSES an offset past EOF (EINVAL) and leaves the position at 0. The
+    // result used to be ignored, so a read past the end returned the file's FIRST bytes instead of
+    // EOF. POSIX: a read at or beyond the end returns 0.
+    if ((uint64_t)offset >= ext4_fsize(&f)) { ext4_fclose(&f); return 0; }
+    if (ext4_fseek(&f, offset, SEEK_SET) != EOK) { ext4_fclose(&f); return 0; }
     size_t bytes_read = 0;
     ext4_fread(&f, buf, len, &bytes_read);
     ext4_fclose(&f);
@@ -91,7 +95,24 @@ int nyx_fs_write_file(const char* path, uint32_t offset, const uint8_t* buf, uin
         if (ext4_fopen(&f, path, "w+") != EOK) return 0;
     }
     
-    ext4_fseek(&f, offset, SEEK_SET);
+    // ★ A write past EOF must leave a zero-filled gap and land AT `offset`. lwext4's ext4_fseek
+    // refuses to seek past EOF and leaves the position at 0, and the result used to be ignored —
+    // so the write silently overwrote the START of the file. SQLite does exactly this (journal
+    // header is 28 bytes, the first page record goes at sector offset 512), and every ext4
+    // database came back empty on reopen. Fill the gap first, as nyx_fs_truncate grows a file.
+    uint64_t cur = ext4_fsize(&f);
+    if ((uint64_t)offset > cur) {
+        static const uint8_t zeros[4096];
+        if (ext4_fseek(&f, (int64_t)cur, SEEK_SET) != EOK) { ext4_fclose(&f); return 0; }
+        uint64_t gap = (uint64_t)offset - cur;
+        while (gap > 0) {
+            size_t chunk = gap < sizeof zeros ? (size_t)gap : sizeof zeros;
+            size_t wrote = 0;
+            if (ext4_fwrite(&f, zeros, chunk, &wrote) != EOK || wrote != chunk) { ext4_fclose(&f); return 0; }
+            gap -= wrote;
+        }
+    }
+    if (ext4_fseek(&f, offset, SEEK_SET) != EOK) { ext4_fclose(&f); return 0; }
     size_t bytes_written = 0;
     ext4_fwrite(&f, buf, len, &bytes_written);
     ext4_fclose(&f);
@@ -164,6 +185,11 @@ void nyx_fs_list_dir(const char* path, void (*cb)(const char*, unsigned char, vo
 
 int nyx_fs_create_file(const char* path) {
     ext4_file f;
+    // ★ An EXISTING file must be left alone. open(O_CREAT) without O_TRUNC calls this on every
+    // open, and "w+" truncates: every ext4 file opened that way was silently emptied (SQLite
+    // reopens its database with O_RDWR|O_CREAT, and found it empty). O_TRUNC is a separate
+    // delete+create in the dispatcher, so truncation never needed to happen here.
+    if (ext4_fopen(&f, path, "r+") == EOK) { ext4_fclose(&f); return 1; }
     // "w+" creates an empty file for reading and writing.
     if (ext4_fopen(&f, path, "w+") != EOK) return 0;
     

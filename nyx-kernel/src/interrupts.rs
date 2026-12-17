@@ -684,6 +684,108 @@ fn fd_snapshot(task: &crate::process::Process, fd: usize) -> Option<FileDescript
 /// `Arc::into_inner` hands the table to exactly one caller — the last holder — atomically, so two
 /// siblings exiting at once on two cores cannot both decide "not last" and leak every socket.
 /// The task keeps a fresh empty table so nothing can index a dead task's slot and panic.
+/// close(2) semantics for POSIX record locks: closing ANY descriptor for a file drops every lock
+/// the process holds on it (filelock.rs). Called with the descriptor a close/dup2/dup3 displaced.
+fn file_closed(tgid: u64, old: &Option<FileDescriptor>) {
+    if let Some(FileDescriptor::File(f)) = old {
+        crate::filelock::release_file(&f.path, tgid);
+    }
+}
+
+/// fcntl(F_GETLK = 5 / F_SETLK = 6 / F_SETLKW = 7) on `fd`, `arg` = user `struct flock *`.
+///
+/// x86-64 `struct flock` (32 bytes): l_type i16 @0, l_whence i16 @2, l_start i64 @8, l_len i64 @16,
+/// l_pid i32 @24. Owner = the thread group, so threads of one process never block each other.
+/// Returns 0 or a negative errno. F_SETLKW waits (1 ms polls) until the range is free; a pending
+/// signal ends the wait with EINTR. No deadlock detection: two processes each waiting on the
+/// other's lock wait until one is killed.
+fn fcntl_record_lock(task: &mut crate::process::Process, fd: usize, cmd: u64, arg: u64) -> i64 {
+    use crate::filelock::{F_RDLCK, F_UNLCK, F_WRLCK};
+    let file = match fd_snapshot(task, fd) {
+        Some(FileDescriptor::File(f)) => f,
+        Some(_) => return EINVAL,
+        None => return EBADF,
+    };
+    let raw: [u8; 32] = match crate::uaccess::read_user(arg) {
+        Some(v) => v,
+        None => return EFAULT,
+    };
+    let l_type = i16::from_le_bytes([raw[0], raw[1]]);
+    let whence = i16::from_le_bytes([raw[2], raw[3]]);
+    let l_start = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let l_len = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+    if l_type != F_RDLCK && l_type != F_WRLCK && l_type != F_UNLCK { return EINVAL; }
+
+    let base: i64 = match whence {
+        0 => 0,                                                        // SEEK_SET
+        1 => *file.offset.lock() as i64,                               // SEEK_CUR
+        2 => crate::vfs::VFS.file_size(&file.path).unwrap_or(0) as i64, // SEEK_END
+        _ => return EINVAL,
+    };
+    let Some(mut start) = base.checked_add(l_start) else { return EINVAL };
+    let end: u64;
+    if l_len > 0 {
+        let Some(e) = start.checked_add(l_len) else { return EINVAL };
+        end = e as u64;
+    } else if l_len == 0 {
+        end = u64::MAX; // to EOF, wherever EOF goes
+    } else {
+        end = start as u64;
+        start += l_len;
+    }
+    if start < 0 { return EINVAL; }
+    let start = start as u64;
+    let owner = task.tgid;
+    let path = file.path.clone();
+    drop(file);
+
+    match cmd {
+        5 => {
+            if l_type == F_UNLCK { return EINVAL; }
+            let mut out = raw;
+            match crate::filelock::conflict(&path, owner, start, end, l_type == F_WRLCK) {
+                Some((t, s, e, pid)) => {
+                    out[0..2].copy_from_slice(&t.to_le_bytes());
+                    out[2..4].copy_from_slice(&0i16.to_le_bytes());
+                    out[8..16].copy_from_slice(&(s as i64).to_le_bytes());
+                    let len = if e == u64::MAX { 0 } else { (e - s) as i64 };
+                    out[16..24].copy_from_slice(&len.to_le_bytes());
+                    out[24..28].copy_from_slice(&(pid as i32).to_le_bytes());
+                }
+                None => out[0..2].copy_from_slice(&F_UNLCK.to_le_bytes()),
+            }
+            if crate::uaccess::write_user(arg, &out) { 0 } else { EFAULT }
+        }
+        6 => match crate::filelock::set(&path, owner, start, end, l_type) {
+            Ok(()) => 0,
+            Err(()) => EAGAIN,
+        },
+        _ => {
+            if crate::filelock::set(&path, owner, start, end, l_type).is_ok() { return 0; }
+            // Wait in 1 ms naps (the nanosleep pattern: deadline + reason BEFORE `Blocked`).
+            let mut ret = EINTR;
+            unsafe {
+                x86_64::instructions::interrupts::enable();
+                loop {
+                    if signal_would_interrupt() { break; }
+                    let percpu = crate::percpu::current();
+                    let curr_idx = percpu.scheduler.core_task_idx[percpu.logical_id as usize % 32];
+                    let wake_ms = crate::time::UPTIME_MS.load(Ordering::Relaxed) + 1;
+                    percpu.scheduler.tasks[curr_idx].wake_tsc = wake_ms;
+                    percpu.scheduler.tasks[curr_idx].wait_reason = crate::scheduler::WaitReason::Timer;
+                    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+                    percpu.scheduler.tasks[curr_idx].state = crate::scheduler::TaskState::Blocked;
+                    if abort_block_if_killed() { break; }
+                    core::arch::asm!("int 0x41");
+                    if crate::filelock::set(&path, owner, start, end, l_type).is_ok() { ret = 0; break; }
+                }
+                x86_64::instructions::interrupts::disable();
+            }
+            ret
+        }
+    }
+}
+
 fn release_fd_table(
     task: &mut crate::process::Process,
 ) -> alloc::vec::Vec<(crate::drivers::net::NetStack, u64, SocketKind)> {
@@ -694,6 +796,7 @@ fn release_fd_table(
     );
     let mut doomed = alloc::vec::Vec::new();
     if let Some(lock) = alloc::sync::Arc::into_inner(mine) {
+        crate::filelock::release_owner(task.tgid);
         for d in lock.into_inner().fds.into_iter().flatten() {
             if let FileDescriptor::Socket(m) = &d {
                 if alloc::sync::Arc::strong_count(m) == 1 {
@@ -2341,6 +2444,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     t.set_cloexec(arg1 as usize, false);
                     (doomed, old)
                 };
+                file_closed(task.tgid, &old);
                 drop(old);
                 if let Some((stack, gen, kind)) = doomed { destroy_socket(stack, gen, kind); }
             }
@@ -3137,6 +3241,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                         let old = t[newfd].replace(fd_obj);
                         t.set_cloexec(newfd, false);
                         drop(t);
+                        file_closed(task.tgid, &old);
                         drop(old); // the displaced descriptor is released after the guard
                     }
                     frame.rax = newfd as u64;
@@ -3158,6 +3263,7 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     let old = t[newfd].replace(fd_obj);
                     t.set_cloexec(newfd, arg3 & O_CLOEXEC != 0);
                     drop(t);
+                    file_closed(task.tgid, &old);
                     drop(old);
                     frame.rax = newfd as u64;
                 }
@@ -3496,6 +3602,9 @@ fn syscall_dispatch_inner(frame: &mut SyscallStackFrame) {
                     }
                     _ => frame.rax = EINVAL as u64,
                 },
+                // F_GETLK / F_SETLK / F_SETLKW: POSIX record locks (filelock.rs). SQLite takes every
+                // database lock through these; the EINVAL they used to get was its "disk I/O error".
+                5 | 6 | 7 => frame.rax = fcntl_record_lock(task, fd, arg2, arg3) as u64,
                 _ => frame.rax = EINVAL as u64,
             }
         },
