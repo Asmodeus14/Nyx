@@ -180,6 +180,8 @@ hardware flashing, host tests and CI.
 | `vendor/` | Nyx's Rust `std` platform layer, musl |
 | `docs/` | documentation |
 
+`tools/compiler/` is an older copy of QCLang (0.2.2). The current compiler is at [Asmodeus14/qclang](https://github.com/Asmodeus14/qclang).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [Code_Of_Conduct.md](Code_Of_Conduct.md). The current
