@@ -18,6 +18,7 @@
 #   B14, L01       added by M1-T6. B14 was fixed by M2-T2 (cross-core TLB shootdown).
 #   M02, M03       added by M2-T2 (fork isolation; mprotect across cores).
 #   M01, M04, P02  added by M2-T3 (fork frame drift; CoW unmap; injected double free).
+#   M05            added by M2-T4 (fork + CoW faults vs a concurrent mmap/munmap thread).
 #
 # The list is EMPTY: every case passes. A new failure must be added here with a reason.
 #   C01            fixed by M1-T5 (CR0 baseline + SMEP on every core, per-core read-back line).

@@ -21,9 +21,12 @@ lazy_static::lazy_static! {
 }
 static NEXT_SHM_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
-lazy_static::lazy_static! {
-    pub static ref MEMORY_MANAGER: Mutex<Option<MemorySystem>> = Mutex::new(None);
-}
+/// The frame allocator and the kernel's page-table mapper. M2-T4: an `IrqMutex`, so holding it
+/// masks interrupts on this core (see `irq_lock`). Lock order (docs/KERNEL.md): nothing that can
+/// take another lock is acquired under it EXCEPT the kernel heap and serial output, both of which
+/// mask interrupts themselves and never take this lock. `SHM_REGISTRY` is taken BEFORE it, never
+/// under it. A TLB shootdown is never sent while it is held.
+pub static MEMORY_MANAGER: crate::irq_lock::IrqMutex<Option<MemorySystem>> = crate::irq_lock::IrqMutex::new(None);
 
 pub static mut PHYS_MEM_OFFSET: u64 = 0;
 pub static mut BOOTLOADER_CR3: u64 = 0;
@@ -335,13 +338,19 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
 }
 
 pub fn virt_to_phys(virt_addr: u64) -> Option<u64> {
-    // Instrumented, NOT watchdogged. `MEMORY_MANAGER` is a bare spin lock with no interrupt
-    // masking, and this is called from the NIC, NVMe, AHCI and USB drivers — i.e. from paths that
-    // run with interrupts off. That makes it the prime remaining suspect for a core that wedges
-    // hard enough to stop taking timer interrupts. `lock_watched` only writes a byte and keeps
-    // spinning; the halting version of this idea froze the machine at boot and was reverted.
-    let mut lock = crate::postmortem::lock_watched(
-        &MEMORY_MANAGER, crate::postmortem::LOCK_MEMORY_MANAGER_V2P);
+    // Instrumented, NOT watchdogged. Called from the NIC, NVMe, AHCI and USB drivers, some of them
+    // with interrupts off. Before M2-T4 the lock did not mask interrupts, which made this the prime
+    // suspect for a core that wedged hard enough to stop taking timer interrupts; now an interrupt
+    // can no longer land on a core that holds it. The breadcrumb stays: if a holder on ANOTHER core
+    // never lets go, the post-mortem still names this acquire. It only records and keeps spinning;
+    // the halting version of this idea froze the machine at boot and was reverted.
+    let mut spins: u64 = 0;
+    let mut lock = loop {
+        if let Some(g) = MEMORY_MANAGER.try_lock() { break g; }
+        spins += 1;
+        if spins == 20_000_000 { crate::postmortem::stuck_lock(crate::postmortem::LOCK_MEMORY_MANAGER_V2P); }
+        core::hint::spin_loop();
+    };
     if let Some(mm) = lock.as_mut() {
         let addr = VirtAddr::new(virt_addr);
         mm.mapper.translate_addr(addr).map(|p| p.as_u64())
@@ -383,8 +392,9 @@ pub fn allocate_user_pages_at(
     num_pages: usize,
     exec: bool,
 ) -> Result<u64, &'static str> {
-    // Watchdogged: this call holds the lock across the `write_bytes` below, which touches a
-    // freshly mapped USER address. A fault there re-enters the lock via the page-fault handler.
+    // Watchdogged, so a re-entry from the page-fault handler would announce itself. M2-T4: nothing
+    // here touches a USER address any more (fresh frames are zeroed through the physical-memory
+    // map before they are mapped), so no fault can happen while the lock is held.
     let mut system_lock = lock_mm_watchdog(MM_SITE_ALLOC_USER_PAGES);
     let system = system_lock.as_mut().ok_or("Memory System not initialized")?;
     let mut active_mapper = unsafe { active_mapper() };
@@ -400,12 +410,15 @@ pub fn allocate_user_pages_at(
 
         unsafe {
             let frame = system.frame_allocator.allocate_frame().ok_or("Out of physical memory!")?;
+            // Zero the FRESH frame through the physical-memory map, before it is mapped: writing it
+            // through its new USER address, as before, was a user-address access under
+            // MEMORY_MANAGER (M2-T4). If the page turns out to be mapped already, the frame is
+            // freed unused below, and the existing page keeps its contents.
+            core::ptr::write_bytes((frame.start_address().as_u64() + PHYS_MEM_OFFSET) as *mut u8, 0, 4096);
 
             match active_mapper.map_to(page, frame, flags, &mut system.frame_allocator) {
                 Ok(mapper) => {
                     mapper.flush();
-                    // Zero only FRESH frames. (Reused pages must keep their contents — see below.)
-                    core::ptr::write_bytes(page.start_address().as_mut_ptr::<u8>(), 0, 4096);
                 }
                 Err(MapToError::PageAlreadyMapped(_)) => {
                     // B-γ FIX: KEEP the existing mapping. ELF segments legitimately share a page
@@ -678,7 +691,7 @@ pub const MM_SITE_ALLOC_USER_PAGES: u8 = 2;
 /// which acquire wedged instead of leaving another mystery freeze. A legitimate contended
 /// acquire completes in microseconds; 50M spins is several orders of magnitude beyond that, so
 /// this cannot fire on a healthy machine.
-fn lock_mm_watchdog(site: u8) -> spin::MutexGuard<'static, Option<MemorySystem>> {
+fn lock_mm_watchdog(site: u8) -> crate::irq_lock::IrqGuard<'static, Option<MemorySystem>> {
     for _ in 0..50_000_000u64 {
         if let Some(g) = MEMORY_MANAGER.try_lock() { return g; }
         core::hint::spin_loop();
@@ -1219,18 +1232,30 @@ pub fn create_shm_block(size: usize) -> Option<u64> {
     let num_pages = (size + 0xFFF) / 0x1000;
     let mut frames = Vec::with_capacity(num_pages);
     
-    let mut sys_lock = MEMORY_MANAGER.lock();
-    let sys = sys_lock.as_mut()?;
-    
-    for _ in 0..num_pages {
-        let frame = sys.frame_allocator.allocate_frame()?;
-        unsafe {
-            let ptr = (frame.start_address().as_u64() + PHYS_MEM_OFFSET) as *mut u8;
-            core::ptr::write_bytes(ptr, 0, 4096);
+    {
+        let mut sys_lock = MEMORY_MANAGER.lock();
+        let sys = sys_lock.as_mut()?;
+
+        for _ in 0..num_pages {
+            let frame = match sys.frame_allocator.allocate_frame() {
+                Some(f) => f,
+                None => {
+                    // Out of memory part-way: give back what was taken (it used to leak).
+                    for &f in frames.iter() { sys.frame_allocator.deallocate_frame(PhysFrame::containing_address(f)); }
+                    return None;
+                }
+            };
+            unsafe {
+                let ptr = (frame.start_address().as_u64() + PHYS_MEM_OFFSET) as *mut u8;
+                core::ptr::write_bytes(ptr, 0, 4096);
+            }
+            frames.push(frame.start_address());
         }
-        frames.push(frame.start_address());
     }
-    
+    // M2-T4: MEMORY_MANAGER is released BEFORE SHM_REGISTRY is taken. `map_shm_block` takes them
+    // in the other order (registry, then memory), and holding both in opposite orders on two cores
+    // is a deadlock: an app creating a window buffer while the compositor maps another.
+
     let id = NEXT_SHM_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     SHM_REGISTRY.lock().push(ShmBlock { id, frames, size });
     Some(id)
@@ -1267,6 +1292,9 @@ pub fn map_shm_block(id: u64, target_vaddr: u64) -> Result<u64, &'static str> {
 /// no longer references the old frames before the app frees them (prevents use-after-free of reused RAM).
 pub fn unmap_shm_range(base_vaddr: u64, size: usize) {
     let num_pages = (size + 0xFFF) / 0x1000;
+    // M2-T4: page tables are edited only under MEMORY_MANAGER. This used to edit them with no lock
+    // at all, racing a fork (or any mapping call) walking the same tables on another core.
+    let _guard = MEMORY_MANAGER.lock();
     let mut active_mapper = unsafe { active_mapper() };
     for i in 0..num_pages {
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(base_vaddr + (i as u64 * 4096)));

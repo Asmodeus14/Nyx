@@ -33,14 +33,40 @@ flowchart TD
 
 | | Where | Status |
 |---|---|---|
-| Physical frames | `BootInfoFrameAllocator` in `memory.rs`, from the bootloader's memory map | 🟢 |
+| Physical frames | `BootInfoFrameAllocator` in `memory.rs`, from the bootloader's memory map. Every frame has a refcount (`frame_meta.rs`); a double free panics | 🟢 |
 | Low memory | Nothing below 1 MiB is ever handed out (`memory::LOW_MEM_RESERVED`) — the SMP real-mode trampoline lives there | 🟢 |
-| Paging | 4-level page tables via the `x86_64` crate; per-process CR3; `fork` clones the user half | 🟢 |
+| Paging | 4-level page tables via the `x86_64` crate; per-process CR3; `fork` copies USER subtrees (copy-on-write, refcounted) and shares kernel-only ones | 🟢 |
 | Kernel heap | `linked_list_allocator`, 64 MiB at `0x4444_4444_0000` (`allocator.rs`) | 🟢 |
 | User memory | `mmap`/`munmap`/`mprotect` (9/11/10); `brk` (12) is a stub returning 0 | 🟢 |
 | W^X | ELF segment permissions are honoured; user stacks are NX | 🟢 |
 | Shared memory | `create_shm_block` / `map_shm` (530/531), unmap/destroy (540/539) — window buffers | 🟢 |
 | MMIO for userspace | `map_user_mmio`, `sys_map_framebuffer` (508) | 🟢 |
+
+### Memory locking (M2-T4)
+
+`MEMORY_MANAGER` (`memory.rs`) guards the frame allocator, the refcount table and page-table edits.
+It is an `irq_lock::IrqMutex`: **holding it masks interrupts on that core**, so no interrupt, timer
+tick or IPI can run there and ask for it again. `tools/mm-lock-check.sh` (CI) keeps it that way and
+keeps every acquire inside `memory.rs`.
+
+Rules for code that holds it:
+
+1. **Nothing that can fault.** A page fault is an exception, not an interrupt, so masking cannot stop
+   one; the page-fault handler takes this lock to resolve copy-on-write, and a fault while holding it
+   deadlocks the core (the `lock_mm_watchdog` sites report this instead of hanging silently). Holders
+   reach frames through the physical-memory map, never through a user address.
+2. **Lock order.**
+   - `SHM_REGISTRY` → `MEMORY_MANAGER`. Never take the registry while holding the memory lock.
+   - Under `MEMORY_MANAGER`, only the kernel heap and serial output may be taken. Both mask interrupts
+     themselves and never take `MEMORY_MANAGER`.
+   - Callers may hold their own locks (a driver's, the GPU's) when they call into `memory.rs`; nothing
+     in `memory.rs` ever takes those.
+3. **Never send a TLB shootdown while holding it** (`tlb::shootdown`). Clear the PTEs under the lock,
+   drop it, shoot down, then free. A core waiting for this lock still acks shootdowns, because they
+   arrive as NMIs.
+4. **From the scheduler tick, only `try_lock`** (`memory::try_reclaim`). The masking means the
+   interrupted code on that core cannot be the holder, but another core may be, and a tick should
+   not spin: it retries on the next one.
 
 ## Scheduling and SMP
 
